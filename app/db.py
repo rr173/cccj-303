@@ -36,8 +36,31 @@ CREATE TABLE IF NOT EXISTS holders (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
     token       TEXT NOT NULL UNIQUE,
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    -- Duplicate-profile merging.  A merged-away account keeps its id (so
+    -- historical rows stay readable) but loses its token and cannot take part
+    -- in new business.  ``merged_into`` points at the account that absorbed
+    -- it; chains are followed so an old id always resolves to the account that
+    -- is still active today.
+    status      TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active','merged')),
+    merged_into TEXT REFERENCES holders(id),
+    merged_at   REAL
 );
+
+-- One row per merge, append-only.  ``merged_holder_id`` is UNIQUE: an account
+-- can be merged away exactly once, which also makes the resolution graph a
+-- forest that can never contain a cycle.
+CREATE TABLE IF NOT EXISTS holder_merges (
+    id               TEXT PRIMARY KEY,
+    keep_holder_id   TEXT NOT NULL REFERENCES holders(id),
+    merged_holder_id TEXT NOT NULL UNIQUE REFERENCES holders(id),
+    merged_at        REAL NOT NULL,
+    actor            TEXT REFERENCES holders(id),
+    details          TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_holder_merges_keep ON holder_merges(keep_holder_id);
 
 CREATE TABLE IF NOT EXISTS collectibles (
     id          TEXT PRIMARY KEY,
@@ -133,7 +156,10 @@ CREATE TABLE IF NOT EXISTS loans (
     -- The custody period (loan whose borrower held the item) during which
     -- this handoff was created.  NULL for the root loan, whose period starts
     -- while the owner still holds the item.
-    custody_loan_id  TEXT REFERENCES loans(id)
+    custody_loan_id  TEXT REFERENCES loans(id),
+    -- How this segment was closed: a physical HANDOFF, or SAME_ACCOUNT_AFTER_MERGE
+    -- when a merge made borrower and return receiver the same account.
+    return_kind      TEXT
 );
 
 -- At most one outstanding (unreturned) loan per sequence position per item.
@@ -191,6 +217,10 @@ CREATE TABLE IF NOT EXISTS loan_return_requests (
                   CHECK (status IN ('pending','completed','void')),
     created_at    REAL NOT NULL,
     completed_at  REAL,
+    -- ACCOUNT when the receiver is (after a merge) the same account as the
+    -- custodian; the segment closes without a physical handoff and no item
+    -- crosses between accounts.
+    completion_kind TEXT,
     void_reason   TEXT
 );
 
@@ -224,8 +254,28 @@ def init_db(path: str | Path) -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(SCHEMA)
+        _migrate_holder_merge_columns(conn)
     finally:
         conn.close()
+
+
+def _migrate_holder_merge_columns(conn: sqlite3.Connection) -> None:
+    """Bring an older database up to the merge-aware schema."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(holders)")}
+    if "status" not in cols:
+        conn.execute(
+            "ALTER TABLE holders ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+        )
+    if "merged_into" not in cols:
+        conn.execute("ALTER TABLE holders ADD COLUMN merged_into TEXT")
+    if "merged_at" not in cols:
+        conn.execute("ALTER TABLE holders ADD COLUMN merged_at REAL")
+    loan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loans)")}
+    if "return_kind" not in loan_cols:
+        conn.execute("ALTER TABLE loans ADD COLUMN return_kind TEXT")
+    rr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loan_return_requests)")}
+    if "completion_kind" not in rr_cols:
+        conn.execute("ALTER TABLE loan_return_requests ADD COLUMN completion_kind TEXT")
 
 
 @contextmanager

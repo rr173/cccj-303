@@ -34,6 +34,9 @@ python3 -m venv .venv
 - `POST /holders` 创建持有人，返回 `token`（只在创建时返回一次）。
 - 之后所有写操作都要带请求头 `X-Holder-Token: <token>`。
 - **不能替别人确认**：确认接口只接受「请求者本人 = 方案中的某位参与者」。
+- **重复档案可合档**：同一会员登记了两个账户时，`POST /holders/merge`
+  同时证明对两个账户的控制权并指定保留哪一个；详见文末
+  [合并重复会员档案](#合并重复会员档案合档)。
 
 ## 数据模型（SQLite）
 
@@ -115,7 +118,9 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST | `/holders` | 创建持有人，返回令牌 |
-| GET | `/holders` | 列出持有人（不含令牌） |
+| GET | `/holders` | 列出持有人（不含令牌；含 `status` 与当前有效账户） |
+| GET | `/holders/{id}` | 查询单个档案；已合档的旧编号会解析到当前有效账户 |
+| POST | `/holders/merge` | 合并两个重复档案（同时证明两个账户的控制权） |
 | POST | `/collectibles` | 以当前持有人身份新建藏品（可指定唯一编号） |
 | GET | `/collectibles` | 列出藏品：当前持有人 + 待确认锁定状态 |
 | GET | `/collectibles/{id}` | 单件藏品详情 |
@@ -132,7 +137,8 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 
 ### 错误码
 
-`INVALID_TOKEN` `MISSING_TOKEN` `CYCLE_TOO_SHORT` `DUPLICATE_HOLDER`
+`INVALID_TOKEN` `MISSING_TOKEN` `HOLDER_MERGED` `HOLDER_ALREADY_MERGED`
+`MERGE_TOKEN_MISMATCH` `MERGE_SAME_HOLDER` `CYCLE_TOO_SHORT` `DUPLICATE_HOLDER`
 `DUPLICATE_ITEM` `PROPOSER_NOT_IN_CYCLE` `NOT_CURRENT_HOLDER`
 `NOT_PARTICIPANT` `ALREADY_CONFIRMED` `ITEM_RESERVED` `PROPOSAL_CLOSED`
 `NOT_CONFIRMED` `DEADLINE_IN_PAST` `COLLECTIBLE_EXISTS` 等。
@@ -142,7 +148,7 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 
 ## 测试覆盖
 
-`tests/` 中 37 个测试。互换部分（20 个）重点覆盖需求中的边界：
+`tests/` 中 59 个测试。互换部分（20 个）重点覆盖需求中的边界：
 
 - 三人循环一次性交割；少于三人 / 重复持有人被拒；
 - 不能替别人确认；
@@ -169,17 +175,31 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
   还物——每个场景后直接核对 SQLite 不变量（唯一保管人、每保管期一次交接、
   责任不提前消失、失效请求不复活）。
 
+重复档案合档部分（22 个，`test_merge.py`）覆盖：
+
+- 必须证明两个令牌、指定保留账户；停用账户令牌失效、不能再次参与合档；
+- 藏品、保管、各段责任与期限归到保留账户，历史快照编号不重写；
+- 保留账户作为被合并方链式合档，旧编号解析到最终有效账户；
+- 含停用账户的未完成提案作废并释放物品；相关交接/还物请求作废，无关请求与占用
+  不受影响、不重新计时；
+- 合档造成同一账户的借展段由该账户结清并记为 `SAME_ACCOUNT_AFTER_MERGE`，
+  只结一段不跨段；普通所有权变化仍记 `HANDOFF`；
+- 并发合档同一档案只成功一次；合档与交割竞争后仍无「半合并」状态；
+- 重启后停用令牌仍被拒、旧编号仍解析到有效账户；SQLite 中合档图为森林、
+  无已停用档案持有藏品或参与未完成提案。
+
 ## 项目结构
 
 ```
 app/
   clock.py    可控制时钟
-  db.py       SQLite 模式、连接与 BEGIN IMMEDIATE 事务
-  service.py  领域逻辑与全部规则（循环互换 + 巡回借展）
+  db.py       SQLite 模式、连接与 BEGIN IMMEDIATE 事务（含启动迁移）
+  service.py  领域逻辑与全部规则（循环互换 + 巡回借展 + 合档）
   main.py     FastAPI 路由与错误处理
 demo.py       端到端演示（相交方案 + 跨方案释放）
 demo_loans.py 巡回借展端到端演示（借出/转借/召回/逾期/还物/交割竞争）
-tests/        测试（37 个）
+demo_merge.py 合档端到端演示（双账户、同账户结清、链式合档）
+tests/        测试（59 个）
 ```
 
 ---
@@ -284,3 +304,107 @@ tests/        测试（37 个）
 同一个完整先后顺序：不会出现两人同时接到同一件实物、责任提前消失或已失效
 请求复活。`tests/test_loan_races.py` 用真实多线程竞争覆盖这些场景，并在
 每个场景后直接读取 SQLite 文件校验借展链不变量。
+
+---
+
+# 合并重复会员档案（合档）
+
+收藏小组里同一位会员有时登记了两个账户，藏品与借展记录分散在两个编号下。
+合档把两个重复档案合成一个有效账户，历史记录保留原编号，当前权利统一归到
+保留账户。
+
+## API 用法
+
+```bash
+# 同时出示两个账户的令牌，并指定保留哪一个
+curl -X POST localhost:8000/holders/merge \
+  -H 'content-type: application/json' \
+  -d '{
+        "keep_holder_id":  "H-<保留>",
+        "keep_token":      "<保留账户的令牌>",
+        "merge_holder_id": "H-<停用>",
+        "merge_token":     "<停用账户的令牌>"
+      }'
+
+# 查询旧编号：会解析到当前仍有效的账户
+curl localhost:8000/holders/H-<停用>
+
+# 查看全部档案（含 status / current_account_id）
+curl localhost:8000/holders
+```
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/holders/merge` | 证明两个令牌、指定保留账户，合并档案 |
+| GET | `/holders/{id}` | 单个档案 + `status`、`merged_into`、`current_account_id`、`resolution_chain` |
+| GET | `/holders` | 全部档案，含 `status` 与当前有效账户 |
+
+- `keep_token`/`merge_token` 必须分别属于对应编号，否则 `403 MERGE_TOKEN_MISMATCH`；
+- 任何一个账户已因合档停用，返回 `409 HOLDER_ALREADY_MERGED`；
+- 不能把一个账户合并到自己（`422 MERGE_SAME_HOLDER`）。
+- 合档后 **停用账户的令牌不再能进行任何操作**，返回 `403 HOLDER_MERGED`
+  （附带 `merged_into` 与 `current_account_id`）。
+- 旧编号仍可查到：`GET /holders/{id}` 返回 `status=merged`、
+  `merged_into` 与最终有效账户 `current_account_id`；多次合档时沿
+  `resolution_chain` 找到最终仍有效的账户。
+- 保留账户以后也可以作为被合并方继续合档：若把当前保留账户 A 合并到账户 B，
+  则 A 与原先并入 A 的所有旧编号都会解析到 B（链式解析）。
+
+## 合档语义
+
+1. **不是实物移动，也不是换主交割**：只把 `collectibles.holder_id` 指向保留
+   账户，不写 `transfers`、不新增/结转借展段、不重置期限、不撤销召回。
+2. **当前权利归保留账户**：藏品所有权、实际保管、各段未尽借展责任的当前办理
+   权（召回、发起还物、接收还物）都通过 `merged_into` 链解析到保留账户；历史
+   借展段的 `lender_id`/`borrower_id` 快照不重写。
+3. **历史与现在可区分**：借展段、邀约、还物请求、交割历史的视图同时给出
+   *快照编号*（`lender`/`borrower`/`from_holder`/`to_holder`）与 *当前账户*
+   （`lender_account_id`/`borrower_account_id`/`*_account`、`current_account_id`），
+   历史参与人编号保持不变。
+4. **未完成业务**：
+   - 包含停用账户的**未完成互换提案立即作废**（`outcome.code = HOLDER_MERGED`），
+     其占用的物品（含其他参与者的物品）在同一事务内释放，可立即复用；
+   - 由停用账户发出、或发给它的**未接受交接请求**（借出/转借邀约）全部作废
+     （`void_reason = HOLDER_MERGED`），其占用的物品不再待命；
+   - 由停用账户发起或接收的**待处理还物请求**作废；
+   - 若合档使某借出请求的接收人变成该借展链中已有的未归还借方，该请求也作废
+     （`BORROWER_ALREADY_IN_CHAIN`）；
+   - **其余仍有效的提案、请求与占用照常有效**，不因合档被取消或重新计时。
+5. **链上不得再次借给已负担的账户**：合档后若两个档案的借展段属于同一条链，
+   原两段都保留（都是独立未履行责任）；此后不得再把该链的实物借给已在该链上
+   承担未尽责任的账户。
+6. **同一账户结清某段**：若合档使某借展段的借方与还物接收方归为同一账户，
+   轮到该段时可由该账户结清；此时记为 `return_kind = SAME_ACCOUNT_AFTER_MERGE`
+   （还物请求 `completion_kind` 相同），表示「合档后同账户结清」而非实物交接。
+   仍严格 **逐段结算、不能跨段**：只有最近一段可结清，结清后责任才推进到上一段。
+   普通交割/所有权变化恰好让借方成为所有人时，仍按实物还物（`HANDOFF`）处理，
+   只有由合档造成的同一账户才记 `SAME_ACCOUNT_AFTER_MERGE`。
+7. **不可作为新业务参与人**：已停用编号不能再出现在新的循环方案、借出邀约
+   接收人、确认或交割中（`HOLDER_MERGED`）。
+
+## 线性化与持久化
+
+合档与互换交割、借展交接、另一笔合档都在同一个 `BEGIN IMMEDIATE` 事务内完成，
+SQLite 是唯一线性化点，结果等价于某个完整先后顺序：
+
+- 不会出现「一边已停权、另一边仍按旧身份办理」——停用账户的令牌在事务外永远
+  先撞上 `HOLDER_MERGED`，事务内对旧编号的写入都会重新解析身份；
+- `holder_merges.merged_holder_id` 为 `UNIQUE`，同一档案并发被合并只会成功一次，
+  另一笔要么看到它已停用、要么撞上唯一约束而整体回滚；
+- 服务重启后，`holders.status`/`merged_into` 与 `holder_merges` 全部从 SQLite
+  恢复，旧编号继续解析到最终有效账户。
+
+`schema` 通过 `app/db.py` 的启动迁移 `ALTER TABLE` 兼容既有数据库：为 `holders`
+增加 `status/merged_into/merged_at`，为 `loans` 增加 `return_kind`，为
+`loan_return_requests` 增加 `completion_kind`。
+
+## 可复跑的合档验证
+
+```bash
+# 服务端（另开终端）
+.venv/bin/uvicorn app.main:app --port 8000
+# 端到端演示：两个账户、两条借展段、未完成提案、并发竞争、链式合档
+.venv/bin/python demo_merge.py http://127.0.0.1:8000
+# 合档专项测试（含并发合档、合档 vs 交割、重启恢复、SQLite 不变量）
+.venv/bin/python -m pytest tests/test_merge.py -q
+```

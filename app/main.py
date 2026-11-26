@@ -35,6 +35,20 @@ class CollectibleCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
+class HolderMerge(BaseModel):
+    """Proof of control of both profiles plus the one to keep.
+
+    ``keep_token`` and ``merge_token`` are the bearer tokens of the two
+    accounts; they must match the ids given.  ``keep_holder_id`` survives;
+    ``merge_holder_id`` is disabled.
+    """
+
+    keep_holder_id: str = Field(min_length=1)
+    keep_token: str = Field(min_length=1)
+    merge_holder_id: str = Field(min_length=1)
+    merge_token: str = Field(min_length=1)
+
+
 class CycleEntry(BaseModel):
     holder_id: str = Field(min_length=1)
     item_id: str = Field(min_length=1)
@@ -115,6 +129,25 @@ def create_app(
     @app.get("/holders")
     def list_holders() -> list[dict]:
         return service.list_holders()
+
+    @app.get("/holders/{holder_id}")
+    def get_holder(holder_id: str) -> dict:
+        """Resolve an old merged id to the account that is effective today."""
+        return service.get_holder(holder_id)
+
+    @app.post("/holders/merge")
+    def merge_holders(body: HolderMerge) -> dict:
+        """Merge two profiles after proving control of both tokens.
+
+        The kept account continues all business; the other token stops
+        authenticating and its id only resolves to the kept account.
+        """
+        return service.merge_holders(
+            body.keep_token,
+            body.merge_token,
+            body.keep_holder_id,
+            body.merge_holder_id,
+        )
 
     # -- collectibles ------------------------------------------------------ #
 

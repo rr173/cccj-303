@@ -24,10 +24,15 @@ Rules implemented here (see README for the full rationale):
 7. A proposal expires at its explicit deadline.  Any read or write that
    observes an overdue proposal finalises the expiry before answering and
    never treats its confirmations as live again.
+8. Two profiles that the same member registered can be merged after proving
+   control of both tokens.  The kept account inherits ownership, custody and
+   every outstanding loan responsibility; the disabled token stops working,
+   its open proposals/handoffs are voided, and its id still resolves to the
+   surviving account.  Historical participant ids are never rewritten.
 
 Concurrency: each operation runs in a ``BEGIN IMMEDIATE`` SQLite transaction
 (``service.serialized_tx``), which gives one global linearization point for
-competing confirmations, settlements, rejections and deadline expiries.
+competing confirmations, settlements, merges, handoffs and deadline expiries.
 """
 
 from __future__ import annotations
@@ -63,6 +68,18 @@ REASON_CHAIN_FROZEN = "CHAIN_FROZEN"
 REASON_RECALLED = "LOAN_RECALLED"
 REASON_OWNERSHIP_CHANGED = "OWNERSHIP_CHANGED"
 REASON_BORROWER_IN_CHAIN = "BORROWER_ALREADY_IN_CHAIN"
+REASON_HOLDER_MERGED = "HOLDER_MERGED"
+
+# Holder profile lifecycle.  A merged-away profile keeps its id for history but
+# can no longer authenticate or take part in new business.
+HOLDER_ACTIVE = "active"
+HOLDER_MERGED = "merged"
+
+# How a return segment was closed.  A normal return is a physical handoff; a
+# merge can make both sides of one segment belong to the same account, in which
+# case that account closes the segment when its turn comes.
+COMPLETION_HANDOFF = "HANDOFF"
+COMPLETION_SAME_ACCOUNT = "SAME_ACCOUNT_AFTER_MERGE"
 
 
 # --------------------------------------------------------------------------- #
@@ -111,10 +128,94 @@ class SwapService:
         row = conn.execute("SELECT * FROM holders WHERE token = ?", (token,)).fetchone()
         if row is None:
             raise ApiError(401, "INVALID_TOKEN", "持有人令牌无效")
+        if row["status"] == HOLDER_MERGED:
+            current = self._account_id(conn, row["id"])
+            raise ApiError(
+                403,
+                "HOLDER_MERGED",
+                "该账户已因合档停用，令牌不能再用于任何操作；请使用保留账户的令牌",
+                extra={
+                    "merged_holder_id": row["id"],
+                    "merged_into": row["merged_into"],
+                    "current_account_id": current,
+                },
+            )
+        return row
+
+    def _raw_holder_by_token(self, conn: sqlite3.Connection, token: str | None) -> sqlite3.Row:
+        """Look up a token without the active-account gate (used by merge)."""
+        if not token:
+            raise ApiError(401, "MISSING_TOKEN", "缺少令牌")
+        row = conn.execute("SELECT * FROM holders WHERE token = ?", (token,)).fetchone()
+        if row is None:
+            raise ApiError(401, "INVALID_TOKEN", "持有人令牌无效")
         return row
 
     def _holder_by_id(self, conn: sqlite3.Connection, holder_id: str) -> sqlite3.Row | None:
         return conn.execute("SELECT * FROM holders WHERE id = ?", (holder_id,)).fetchone()
+
+    def _account_id(self, conn: sqlite3.Connection, holder_id: str | None) -> str | None:
+        """Resolve a (possibly merged-away) profile id to the active account.
+
+        Historical rows keep the profile id they were written with; current
+        rights (ownership, custody, return obligations, recall) always resolve
+        through this chain, so an old id finds the account that is still
+        effective today even after several chained merges.
+        """
+        if holder_id is None:
+            return None
+        seen: set[str] = set()
+        current = holder_id
+        while current is not None and current not in seen:
+            seen.add(current)
+            row = conn.execute(
+                "SELECT status, merged_into FROM holders WHERE id = ?", (current,)
+            ).fetchone()
+            if row is None or not row["merged_into"]:
+                return current
+            current = row["merged_into"]
+        return current
+
+    def _account(self, conn: sqlite3.Connection, holder_id: str | None) -> sqlite3.Row | None:
+        return self._holder_by_id(conn, self._account_id(conn, holder_id))
+
+    def _holder_ref(
+        self, conn: sqlite3.Connection, holder_id: str | None
+    ) -> dict | None:
+        """Snapshot identity of a historical row plus the account that may act now."""
+        if holder_id is None:
+            return None
+        profile = self._holder_by_id(conn, holder_id)
+        account_id = self._account_id(conn, holder_id)
+        account = self._holder_by_id(conn, account_id)
+        return {
+            "id": holder_id,
+            "name": profile["name"] if profile else None,
+            "account_id": account_id,
+            "account_name": account["name"] if account else None,
+            "merged": bool(account_id and account_id != holder_id),
+        }
+
+    def _require_active_holder(
+        self, conn: sqlite3.Connection, holder_id: str, role: str = "参与人"
+    ) -> sqlite3.Row:
+        row = self._holder_by_id(conn, holder_id)
+        if row is None:
+            raise ApiError(404, "HOLDER_NOT_FOUND", f"持有人 {holder_id} 不存在")
+        if row["status"] == HOLDER_MERGED:
+            current = self._account_id(conn, holder_id)
+            raise ApiError(
+                409,
+                "HOLDER_MERGED",
+                f"{role} {holder_id} 已因合档停用，不能作为新业务的{role}；"
+                f"请使用保留账户 {current}",
+                extra={
+                    "merged_holder_id": holder_id,
+                    "merged_into": row["merged_into"],
+                    "current_account_id": current,
+                },
+            )
+        return row
 
     def _collectible(self, conn: sqlite3.Connection, item_id: str) -> sqlite3.Row | None:
         return conn.execute("SELECT * FROM collectibles WHERE id = ?", (item_id,)).fetchone()
@@ -224,7 +325,12 @@ class SwapService:
         return proposal
 
     def _scan_invalidations(self, conn: sqlite3.Connection, now: float) -> list[str]:
-        """Invalidate every open proposal whose holders no longer match reality."""
+        """Invalidate every open proposal whose holders no longer match reality.
+
+        A proposal also stops being viable the moment one of its listed
+        profiles is merged away: the merged profile may not take part in new
+        business, so the whole cycle is closed and its reservations released.
+        """
         open_ids = conn.execute(
             "SELECT id FROM proposals WHERE status = 'open' ORDER BY created_at"
         ).fetchall()
@@ -234,8 +340,22 @@ class SwapService:
             parts = self._participants(conn, pid)
             mismatches = []
             for part in parts:
+                profile = self._holder_by_id(conn, part["holder_id"])
                 item = self._collectible(conn, part["item_id"])
-                if item is None or item["holder_id"] != part["holder_id"]:
+                if profile is not None and profile["status"] == HOLDER_MERGED:
+                    mismatches.append(
+                        {
+                            "holder_id": part["holder_id"],
+                            "item_id": part["item_id"],
+                            "expected_holder": part["holder_id"],
+                            "actual_holder": self._account_id(conn, part["holder_id"]),
+                            "reason": REASON_HOLDER_MERGED,
+                            "caused_by_proposal": None,
+                        }
+                    )
+                elif item is None or self._account_id(conn, item["holder_id"]) != (
+                    self._account_id(conn, part["holder_id"])
+                ):
                     cause = None
                     transfer = conn.execute(
                         "SELECT * FROM transfers WHERE item_id = ? AND from_holder = ? "
@@ -249,7 +369,11 @@ class SwapService:
                             "holder_id": part["holder_id"],
                             "item_id": part["item_id"],
                             "expected_holder": part["holder_id"],
-                            "actual_holder": None if item is None else item["holder_id"],
+                            "actual_holder": (
+                                None
+                                if item is None
+                                else self._account_id(conn, item["holder_id"])
+                            ),
                             "caused_by_proposal": cause,
                         }
                     )
@@ -260,22 +384,33 @@ class SwapService:
                 (m["caused_by_proposal"] for m in mismatches if m["caused_by_proposal"]), None
             )
             first = mismatches[0]
+            merged_only = all(
+                m.get("reason") == REASON_HOLDER_MERGED for m in mismatches
+            )
             item_name = None
             item_row = self._collectible(conn, first["item_id"])
             if item_row is not None:
                 item_name = item_row["name"]
-            message = (
-                f"原持有人已不再持有物品 {first['item_id']}"
-                f"（{item_name}）：列出持有人 {first['expected_holder']}，"
-                f"现持有人 {first['actual_holder']}"
-            )
+            if merged_only:
+                message = (
+                    f"参与者账户 {first['expected_holder']} 已因合档停用，"
+                    "不能再作为提案参与人"
+                )
+                reason_code = REASON_HOLDER_MERGED
+            else:
+                message = (
+                    f"原持有人已不再持有物品 {first['item_id']}"
+                    f"（{item_name}）：列出持有人 {first['expected_holder']}，"
+                    f"现持有人 {first['actual_holder']}"
+                )
+                reason_code = "HOLDER_MISMATCH"
             if cause_pid:
                 message += f"，由提案 {cause_pid} 的交割导致"
             self._close(
                 conn,
                 proposal,
                 INVALIDATED,
-                "HOLDER_MISMATCH",
+                reason_code,
                 message,
                 now,
                 invalidated_by=cause_pid,
@@ -286,7 +421,7 @@ class SwapService:
                 now,
                 "INVALIDATED",
                 proposal_id=pid,
-                code="HOLDER_MISMATCH",
+                code=reason_code,
                 mismatches=mismatches,
                 invalidated_by=cause_pid,
             )
@@ -320,7 +455,8 @@ class SwapService:
     # -- serialisation / presentation -------------------------------------- #
 
     def _item_view(self, conn: sqlite3.Connection, item: sqlite3.Row, now: float) -> dict:
-        holder = self._holder_by_id(conn, item["holder_id"])
+        owner_id = self._account_id(conn, item["holder_id"])
+        holder = self._holder_by_id(conn, owner_id)
         reservation = conn.execute(
             "SELECT * FROM reservations WHERE item_id = ?", (item["id"],)
         ).fetchone()
@@ -342,8 +478,12 @@ class SwapService:
             prop = self._proposal(conn, last_transfer["proposal_id"])
             transfer_view = {
                 "proposal_id": last_transfer["proposal_id"],
+                # Historical party ids are never rewritten; the account ids
+                # show who is effective today (after any merge).
                 "from_holder": last_transfer["from_holder"],
                 "to_holder": last_transfer["to_holder"],
+                "from_account_id": self._account_id(conn, last_transfer["from_holder"]),
+                "to_account_id": self._account_id(conn, last_transfer["to_holder"]),
                 "at": iso(last_transfer["at"]),
                 "reason": {
                     "status": prop["status"] if prop else None,
@@ -353,11 +493,14 @@ class SwapService:
             }
 
         # Touring-loan summary.  ``holder`` stays the *owner*; custodian tells
-        # who physically holds the item while it is on loan.
+        # who physically holds the item while it is on loan.  Both ids resolve
+        # through any merge so an old profile id always names today's account.
         active_loans = self._active_loans(conn, item["id"])
         latest_loan = active_loans[-1] if active_loans else None
         custodian_id = (
-            latest_loan["borrower_id"] if latest_loan is not None else item["holder_id"]
+            self._account_id(conn, latest_loan["borrower_id"])
+            if latest_loan is not None
+            else owner_id
         )
         custodian = self._holder_by_id(conn, custodian_id)
         loan_summary = None
@@ -378,8 +521,11 @@ class SwapService:
         return {
             "id": item["id"],
             "name": item["name"],
-            "holder": {"id": item["holder_id"], "name": holder["name"] if holder else None},
-            "owner": {"id": item["holder_id"], "name": holder["name"] if holder else None},
+            "holder": {"id": owner_id, "name": holder["name"] if holder else None},
+            "owner": {"id": owner_id, "name": holder["name"] if holder else None},
+            # The stored profile (may be a merged-away id); ``owner``/``holder``
+            # above always name the account that is effective today.
+            "owner_profile_id": item["holder_id"],
             "custodian": {
                 "id": custodian_id,
                 "name": custodian["name"] if custodian else None,
@@ -437,6 +583,7 @@ class SwapService:
                     "position": part["position"],
                     "holder_id": part["holder_id"],
                     "holder_name": holder["name"] if holder else None,
+                    "current_account_id": self._account_id(conn, part["holder_id"]),
                     "gives_item_id": part["item_id"],
                     "gives_item_name": item["name"] if item else None,
                     "receives_item_id": receiving_item,
@@ -446,21 +593,25 @@ class SwapService:
                     "confirmation_active": bool(c and c["released_at"] is None),
                     "released_at": iso(c["released_at"]) if c and c["released_at"] else None,
                     "item_reserved_here": part["item_id"] in reserved,
-                    "item_still_held": bool(item and item["holder_id"] == part["holder_id"]),
+                    "item_still_held": bool(
+                        item and self._account_id(conn, item["holder_id"])
+                        == self._account_id(conn, part["holder_id"])
+                    ),
                 }
             )
 
         final_holders = []
         for part in parts:
             item = self._collectible(conn, part["item_id"])
+            holder_id = None if item is None else self._account_id(conn, item["holder_id"])
             holder_name = None
-            if item is not None:
-                row = self._holder_by_id(conn, item["holder_id"])
+            if holder_id is not None:
+                row = self._holder_by_id(conn, holder_id)
                 holder_name = row["name"] if row else None
             final_holders.append(
                 {
                     "item_id": part["item_id"],
-                    "holder_id": None if item is None else item["holder_id"],
+                    "holder_id": holder_id,
                     "holder_name": holder_name,
                 }
             )
@@ -565,10 +716,305 @@ class SwapService:
 
     def list_holders(self) -> list[dict]:
         with serialized_tx(self.db_path) as conn:
-            return [
-                {"id": r["id"], "name": r["name"]}
-                for r in conn.execute("SELECT * FROM holders ORDER BY created_at, id")
+            now = self._now()
+            self._sweep(conn, now)
+            rows = conn.execute(
+                "SELECT * FROM holders ORDER BY created_at, id"
+            ).fetchall()
+            out = []
+            for r in rows:
+                current = self._account_id(conn, r["id"])
+                out.append(
+                    {
+                        "id": r["id"],
+                        "name": r["name"],
+                        "status": r["status"],
+                        "merged_into": r["merged_into"],
+                        "current_account_id": current,
+                        "merged_at": iso(r["merged_at"]),
+                        "created_at": iso(r["created_at"]),
+                    }
+                )
+            return out
+
+    def get_holder(self, holder_id: str) -> dict:
+        """Profile view that resolves an old merged id to today's account."""
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            row = self._holder_by_id(conn, holder_id)
+            if row is None:
+                raise ApiError(404, "HOLDER_NOT_FOUND", f"持有人 {holder_id} 不存在")
+            chain = []
+            seen: set[str] = set()
+            cursor = holder_id
+            while cursor is not None and cursor not in seen:
+                seen.add(cursor)
+                node = self._holder_by_id(conn, cursor)
+                if node is None:
+                    break
+                chain.append(
+                    {
+                        "id": node["id"],
+                        "name": node["name"],
+                        "status": node["status"],
+                        "merged_into": node["merged_into"],
+                        "at": iso(node["merged_at"]),
+                    }
+                )
+                cursor = node["merged_into"]
+            current = self._account_id(conn, holder_id)
+            merges = conn.execute(
+                "SELECT * FROM holder_merges WHERE keep_holder_id = ? "
+                "OR merged_holder_id = ? ORDER BY merged_at, id",
+                (holder_id, holder_id),
+            ).fetchall()
+            return {
+                "id": row["id"],
+                "name": row["name"],
+                "status": row["status"],
+                "created_at": iso(row["created_at"]),
+                "merged_at": iso(row["merged_at"]),
+                "merged_into": row["merged_into"],
+                "current_account_id": current,
+                "resolution_chain": chain,
+                "merges": [
+                    {
+                        "id": m["id"],
+                        "keep_holder_id": m["keep_holder_id"],
+                        "merged_holder_id": m["merged_holder_id"],
+                        "merged_at": iso(m["merged_at"]),
+                    }
+                    for m in merges
+                ],
+            }
+
+    # -- duplicate-profile merging ----------------------------------------- #
+    #
+    # A member who registered two accounts can prove control of both tokens
+    # and ask to fold one profile into the other.  The merge is one SQLite
+    # transaction, so it linearises against settlements, handoffs and other
+    # merges: every competing request observes a complete before or after
+    # state.  The merged-away profile keeps its id for history, but its token
+    # stops authenticating and it can never again be named in new business.
+    # Ownership, custody and every outstanding loan segment are re-pointed
+    # only through *resolution* (``merged_into`` chains), never rewritten, so
+    # historical participant ids stay as they were while current rights follow
+    # the surviving account.
+    # ------------------------------------------------------------------ #
+
+    def _close_open_proposals_with_holder(
+        self, conn: sqlite3.Connection, holder_id: str, now: float
+    ) -> list[dict]:
+        affected = conn.execute(
+            "SELECT p.* FROM proposals p JOIN participants pa ON pa.proposal_id = p.id "
+            "WHERE p.status = 'open' AND pa.holder_id = ? ORDER BY p.created_at, p.id",
+            (holder_id,),
+        ).fetchall()
+        closed = []
+        for proposal in affected:
+            self._close(
+                conn,
+                proposal,
+                INVALIDATED,
+                "HOLDER_MERGED",
+                f"提案包含已因合档停用的账户 {holder_id}，整案作废并解除全部占用",
+                now,
+            )
+            released = self._release_all_confirmations(
+                conn, proposal["id"], now, "HOLDER_MERGED"
+            )
+            self._log(
+                conn,
+                now,
+                "INVALIDATED",
+                proposal_id=proposal["id"],
+                code="HOLDER_MERGED",
+                merged_holder_id=holder_id,
+                released=released,
+            )
+            closed.append(proposal["id"])
+        return closed
+
+    def _void_merge_affected_requests(
+        self, conn: sqlite3.Connection, merged_id: str, now: float
+    ) -> tuple[list[dict], list[dict]]:
+        """Void unaccepted handoffs issued by or addressed to the merged account."""
+        offers = []
+        for offer in conn.execute(
+            "SELECT * FROM loan_offers WHERE status = 'pending' "
+            "AND (from_holder_id = ? OR to_holder_id = ?) ORDER BY created_at, id",
+            (merged_id, merged_id),
+        ).fetchall():
+            self._void_offer(conn, offer, now, REASON_HOLDER_MERGED)
+            offers.append(offer["id"])
+        requests = []
+        for req in conn.execute(
+            "SELECT * FROM loan_return_requests WHERE status = 'pending' "
+            "AND (requested_by = ? OR to_holder_id = ?) ORDER BY created_at, id",
+            (merged_id, merged_id),
+        ).fetchall():
+            self._void_return_request(
+                conn, req, now, REASON_HOLDER_MERGED
+            )
+            requests.append(req["id"])
+        return offers, requests
+
+    def _void_offers_with_borrower_in_chain(
+        self, conn: sqlite3.Connection, keep_id: str, merged_id: str, now: float
+    ) -> list[dict]:
+        """Void pending handoffs made impossible by the merge.
+
+        After the merge the surviving account may already owe an item in some
+        chain.  A still-pending handoff addressed to that account (either under
+        the kept id or the just-merged profile id) can never be accepted, since
+        that would lend to the same borrower twice.  It is voided immediately.
+        Offers addressed to other members are left untouched: a valid request
+        must not be cancelled merely because a merge happened.
+        """
+        voided = []
+        pending = conn.execute(
+            "SELECT * FROM loan_offers WHERE status = 'pending' "
+            "AND to_holder_id IN (?, ?) ORDER BY created_at, id",
+            (keep_id, merged_id),
+        ).fetchall()
+        for offer in pending:
+            if self._account_id(conn, offer["to_holder_id"]) != keep_id:
+                continue
+            active = self._active_loans(conn, offer["item_id"])
+            borrowers = {self._account_id(conn, l["borrower_id"]) for l in active}
+            if keep_id in borrowers:
+                self._void_offer(conn, offer, now, REASON_BORROWER_IN_CHAIN)
+                voided.append(offer["id"])
+        return voided
+
+    def merge_holders(
+        self,
+        keep_token: str,
+        merge_token: str,
+        keep_holder_id: str,
+        merge_holder_id: str,
+    ) -> dict:
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+
+            keep = self._raw_holder_by_token(conn, keep_token)
+            other = self._raw_holder_by_token(conn, merge_token)
+            if keep["id"] != keep_holder_id or other["id"] != merge_holder_id:
+                raise ApiError(
+                    403,
+                    "MERGE_TOKEN_MISMATCH",
+                    "提供的令牌与要合并的两个账户编号不一致",
+                )
+            if keep["id"] == other["id"]:
+                raise ApiError(
+                    422, "MERGE_SAME_HOLDER", "不能把一个账户合并到它自己"
+                )
+            for role, row in (("保留", keep), ("被停用", other)):
+                if row["status"] == HOLDER_MERGED:
+                    raise ApiError(
+                        409,
+                        "HOLDER_ALREADY_MERGED",
+                        f"{role}账户 {row['id']} 已经因合档停用，不能再次参与合档",
+                        extra={
+                            "holder_id": row["id"],
+                            "merged_into": row["merged_into"],
+                            "current_account_id": self._account_id(conn, row["id"]),
+                        },
+                    )
+
+            keep_id = keep["id"]
+            merged_id = other["id"]
+
+            # 1. Finish (void) every unaccepted handoff issued by / addressed to
+            #    the account that is about to disappear.
+            voided_offers, voided_returns = self._void_merge_affected_requests(
+                conn, merged_id, now
+            )
+
+            # 2. Every open exchange proposal that includes the profile is
+            #    invalidated and its reservations released at once, freeing
+            #    the other participants' items for reuse.
+            closed_proposals = self._close_open_proposals_with_holder(
+                conn, merged_id, now
+            )
+
+            # 3. Move ownership of the profile's items to the surviving
+            #    account.  This is a book-keeping identity change, not a swap
+            #    settlement: no ``transfers`` row, no physical handoff.
+            moved_items = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM collectibles WHERE holder_id = ? ORDER BY id",
+                    (merged_id,),
+                ).fetchall()
             ]
+            conn.execute(
+                "UPDATE collectibles SET holder_id = ? WHERE holder_id = ?",
+                (keep_id, merged_id),
+            )
+
+            # 4. Mark the profile merged.  ``merged_holder_id`` is UNIQUE, so a
+            #    concurrent second merge of the same profile fails loudly.
+            conn.execute(
+                "UPDATE holders SET status = 'merged', merged_into = ?, merged_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (keep_id, now, merged_id),
+            )
+            merge_id = "M-" + uuid.uuid4().hex[:12]
+            details = {
+                "moved_items": moved_items,
+                "closed_proposals": closed_proposals,
+                "voided_offers": voided_offers,
+                "voided_return_requests": voided_returns,
+            }
+            try:
+                conn.execute(
+                    "INSERT INTO holder_merges (id, keep_holder_id, merged_holder_id, "
+                    "merged_at, actor, details) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        merge_id, keep_id, merged_id, now, keep_id,
+                        json.dumps(details, ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:  # pragma: no cover - guarded above
+                raise ApiError(409, "HOLDER_ALREADY_MERGED", "该账户已被合并") from exc
+
+            # 5. Lending offers that are unrelated to the profile can survive,
+            #    unless the merge made the recipient an existing unreturned
+            #    borrower in the same chain.
+            borrower_voided = self._void_offers_with_borrower_in_chain(
+                conn, keep_id, merged_id, now
+            )
+            details["borrower_in_chain_voided"] = borrower_voided
+
+            self._log(
+                conn,
+                now,
+                "HOLDER_MERGED",
+                actor=keep_id,
+                merge=merge_id,
+                keep_holder_id=keep_id,
+                merged_holder_id=merged_id,
+                **details,
+            )
+            return {
+                "merge_id": merge_id,
+                "at": iso(now),
+                "kept": {"id": keep_id, "name": keep["name"]},
+                "merged": {
+                    "id": merged_id,
+                    "name": other["name"],
+                    "token_disabled": True,
+                },
+                "current_account_id": keep_id,
+                "moved_items": moved_items,
+                "closed_proposals": closed_proposals,
+                "voided_offers": voided_offers + borrower_voided,
+                "voided_return_requests": voided_returns,
+                "details": details,
+            }
 
     def create_collectible(self, token: str, item_id: str | None, name: str) -> dict:
         with serialized_tx(self.db_path) as conn:
@@ -619,6 +1065,8 @@ class SwapService:
                         "proposal_id": t["proposal_id"],
                         "from_holder": t["from_holder"],
                         "to_holder": t["to_holder"],
+                        "from_account_id": self._account_id(conn, t["from_holder"]),
+                        "to_account_id": self._account_id(conn, t["to_holder"]),
                         "at": iso(t["at"]),
                         "reason": {
                             "status": prop["status"] if prop else None,
@@ -630,7 +1078,8 @@ class SwapService:
             return {
                 "id": item["id"],
                 "name": item["name"],
-                "current_holder": item["holder_id"],
+                "current_holder": self._account_id(conn, item["holder_id"]),
+                "owner_profile_id": item["holder_id"],
                 "transfers": history,
                 "pending_confirmation": self._item_view(conn, item, now)["pending_confirmation"],
             }
@@ -676,21 +1125,35 @@ class SwapService:
                 )
 
             # creation-time sanity check: every listed item is held by its
-            # listed holder.  This is re-checked on every confirmation.
+            # listed holder.  This is re-checked on every confirmation.  A
+            # merged-away profile can no longer be named in a new cycle.
+            seen_accounts = set()
             for entry in cycle:
                 holder = self._holder_by_id(conn, entry["holder_id"])
                 if holder is None:
                     raise ApiError(404, "HOLDER_NOT_FOUND", f"持有人 {entry['holder_id']} 不存在")
+                if holder["status"] == HOLDER_MERGED:
+                    self._require_active_holder(conn, entry["holder_id"], "参与人")
+                account_id = self._account_id(conn, entry["holder_id"])
+                if account_id in seen_accounts:
+                    raise ApiError(
+                        422,
+                        "DUPLICATE_HOLDER",
+                        f"持有人 {entry['holder_id']} 与同一账户的其他参与者重复"
+                        "（合档后按同一账户计）",
+                    )
+                seen_accounts.add(account_id)
                 item = self._collectible(conn, entry["item_id"])
                 if item is None:
                     raise ApiError(
                         404, "COLLECTIBLE_NOT_FOUND", f"收藏品 {entry['item_id']} 不存在"
                     )
-                if item["holder_id"] != entry["holder_id"]:
+                if self._account_id(conn, item["holder_id"]) != account_id:
                     raise ApiError(
                         409,
                         "NOT_CURRENT_HOLDER",
-                        f"收藏品 {entry['item_id']} 当前持有人为 {item['holder_id']}，"
+                        f"收藏品 {entry['item_id']} 当前持有人为 "
+                        f"{self._account_id(conn, item['holder_id'])}，"
                         f"不是 {entry['holder_id']}",
                     )
 
@@ -791,7 +1254,9 @@ class SwapService:
                 )
 
             item = self._collectible(conn, part["item_id"])
-            if item is None or item["holder_id"] != holder["id"]:
+            if item is None or self._account_id(conn, item["holder_id"]) != self._account_id(
+                conn, holder["id"]
+            ):
                 raise ApiError(
                     409,
                     "NOT_CURRENT_HOLDER",
@@ -803,7 +1268,9 @@ class SwapService:
             # already invalidates mismatching proposals).
             for other in self._participants(conn, proposal_id):
                 other_item = self._collectible(conn, other["item_id"])
-                if other_item is None or other_item["holder_id"] != other["holder_id"]:
+                if other_item is None or self._account_id(
+                    conn, other_item["holder_id"]
+                ) != self._account_id(conn, other["holder_id"]):
                     raise ApiError(
                         409,
                         "CYCLE_STALE",
@@ -876,9 +1343,19 @@ class SwapService:
         n = len(parts)
 
         # Re-verify the full cycle immediately before committing ownership.
+        # Identity is resolved through merges; a merged-away profile can never
+        # be a participant of a live cycle.
         for part in parts:
+            if self._holder_by_id(conn, part["holder_id"])["status"] == HOLDER_MERGED:
+                raise ApiError(
+                    409,
+                    "CYCLE_STALE",
+                    "交割前复核失败：参与者账户已因合档停用",
+                )
             item = self._collectible(conn, part["item_id"])
-            if item is None or item["holder_id"] != part["holder_id"]:
+            if item is None or self._account_id(
+                conn, item["holder_id"]
+            ) != self._account_id(conn, part["holder_id"]):
                 raise ApiError(
                     409,
                     "CYCLE_STALE",
@@ -987,6 +1464,10 @@ class SwapService:
             ).fetchone()
             if require_confirmed and confirmation is None:
                 raise ApiError(409, "NOT_CONFIRMED", "你尚未确认该提案，无法撤回")
+            if not require_confirmed and part is None:
+                raise ApiError(
+                    403, "NOT_PARTICIPANT", "只有方案内的参与者可以拒绝或撤回"
+                )
             if code is None:
                 code = (
                     "WITHDRAWN_BY_CONFIRMER"
@@ -1064,10 +1545,36 @@ class SwapService:
     def _custodian_id(self, conn: sqlite3.Connection, item: sqlite3.Row) -> str:
         """Who physically holds the item right now: last borrower or owner."""
         latest = self._latest_active_loan(conn, item["id"])
-        return latest["borrower_id"] if latest is not None else item["holder_id"]
+        if latest is not None:
+            return self._account_id(conn, latest["borrower_id"])
+        return self._account_id(conn, item["holder_id"])
 
     def _is_root(self, loan: sqlite3.Row) -> bool:
         return loan["parent_loan_id"] is None
+
+    def _is_merged(self, conn: sqlite3.Connection, holder_id: str | None) -> bool:
+        return holder_id is not None and self._account_id(conn, holder_id) != holder_id
+
+    def _segment_same_account(
+        self, conn: sqlite3.Connection, item: sqlite3.Row, loan: sqlite3.Row
+    ) -> tuple[bool, bool]:
+        """Whether both sides of a segment are one account, and if a merge did it.
+
+        Returns ``(same_account, merge_involved)``.  ``merge_involved`` is true
+        when at least one snapshot party resolves to a different (surviving)
+        account, i.e. the coincidence is *caused by* a merge rather than merely
+        by an ownership change that made the borrower the current owner.
+        """
+        borrower_account = self._account_id(conn, loan["borrower_id"])
+        receiver = self._return_receiver_id(conn, item, loan)
+        if borrower_account is None or borrower_account != receiver:
+            return False, False
+        merge_involved = (
+            self._is_merged(conn, loan["borrower_id"])
+            or self._is_merged(conn, loan["lender_id"])
+            or (self._is_root(loan) and self._is_merged(conn, item["holder_id"]))
+        )
+        return True, merge_involved
 
     def _return_receiver_id(
         self, conn: sqlite3.Connection, item: sqlite3.Row, loan: sqlite3.Row
@@ -1076,11 +1583,12 @@ class SwapService:
 
         For re-loans it is always the snapshot lender (the previous custodian).
         For the root loan recall and return-receive rights follow ownership:
-        whoever currently owns the item receives the final return.
+        whoever currently owns the item receives the final return.  Snapshots
+        resolve through merges, so the account that is effective today acts.
         """
         if self._is_root(loan):
-            return item["holder_id"]
-        return loan["lender_id"]
+            return self._account_id(conn, item["holder_id"])
+        return self._account_id(conn, loan["lender_id"])
 
     def _chain_is_frozen(
         self, conn: sqlite3.Connection, loans: list[sqlite3.Row], now: float
@@ -1283,8 +1791,12 @@ class SwapService:
     # -- presentation ------------------------------------------------------- #
 
     def _offer_view(self, conn: sqlite3.Connection, offer: sqlite3.Row, now: float) -> dict:
+        # Historical party names stay as they were; account ids/names show who
+        # may act today after any merge.
         to = self._holder_by_id(conn, offer["to_holder_id"])
         frm = self._holder_by_id(conn, offer["from_holder_id"])
+        to_account = self._account(conn, offer["to_holder_id"])
+        from_account = self._account(conn, offer["from_holder_id"])
         parent = (
             self._loan(conn, offer["parent_loan_id"])
             if offer["parent_loan_id"] is not None
@@ -1295,6 +1807,16 @@ class SwapService:
             "item_id": offer["item_id"],
             "from_holder": {"id": offer["from_holder_id"], "name": frm["name"] if frm else None},
             "to_holder": {"id": offer["to_holder_id"], "name": to["name"] if to else None},
+            "from_account": {
+                "id": self._account_id(conn, offer["from_holder_id"]),
+                "name": from_account["name"] if from_account else None,
+            },
+            "to_account": {
+                "id": self._account_id(conn, offer["to_holder_id"]),
+                "name": to_account["name"] if to_account else None,
+            },
+            "from_account_id": self._account_id(conn, offer["from_holder_id"]),
+            "to_account_id": self._account_id(conn, offer["to_holder_id"]),
             "parent_loan_id": offer["parent_loan_id"],
             "custody_loan_id": offer["custody_loan_id"],
             "kind": "reloan" if offer["parent_loan_id"] is not None else "loan",
@@ -1309,13 +1831,18 @@ class SwapService:
         }
 
     def _loan_view(self, conn: sqlite3.Connection, item: sqlite3.Row, loan: sqlite3.Row, now: float) -> dict:
+        # Snapshot names as recorded; account fields resolve through merges.
         lender = self._holder_by_id(conn, loan["lender_id"])
         borrower = self._holder_by_id(conn, loan["borrower_id"])
+        lender_account = self._account(conn, loan["lender_id"])
+        borrower_account_row = self._account(conn, loan["borrower_id"])
         receiver_id = self._return_receiver_id(conn, item, loan)
         receiver = self._holder_by_id(conn, receiver_id)
         active = self._active_loans(conn, loan["item_id"])
         frozen = self._chain_is_frozen(conn, active, now)
         overdue = now >= loan["due_at"]
+        custodian_id = self._custodian_id(conn, item)
+        borrower_account = self._account_id(conn, loan["borrower_id"])
         pending_req = conn.execute(
             "SELECT * FROM loan_return_requests WHERE loan_id = ? AND status = 'pending' "
             "ORDER BY created_at DESC LIMIT 1",
@@ -1336,21 +1863,45 @@ class SwapService:
             "parent_loan_id": loan["parent_loan_id"],
             "custody_loan_id": loan["custody_loan_id"],
             "is_root": self._is_root(loan),
+            # Snapshot parties as recorded at handoff time ...
             "lender": {"id": loan["lender_id"], "name": lender["name"] if lender else None},
             "borrower": {"id": loan["borrower_id"], "name": borrower["name"] if borrower else None},
+            "lender_account": {
+                "id": self._account_id(conn, loan["lender_id"]),
+                "name": lender_account["name"] if lender_account else None,
+            },
+            "borrower_account": {
+                "id": borrower_account,
+                "name": borrower_account_row["name"] if borrower_account_row else None,
+            },
+            "lender_account_id": self._account_id(conn, loan["lender_id"]),
+            "borrower_account_id": borrower_account,
             "created_at": iso(loan["created_at"]),
             "due_at": iso(loan["due_at"]),
             "overdue": overdue,
             "recalled_at": iso(loan["recalled_at"]),
             "recalled": loan["recalled_at"] is not None,
             "returned_at": iso(loan["returned_at"]),
+            "return_kind": loan["return_kind"],
             "status": "returned" if loan["returned_at"] is not None else "active",
             "frozen": frozen and loan["returned_at"] is None,
+            # ... and who may act on it now.
+            "current_borrower_id": borrower_account if loan["returned_at"] is None else None,
             "return_receiver": {
                 "id": receiver_id,
                 "name": receiver["name"] if receiver else None,
             },
             "return_receiver_follows_ownership": self._is_root(loan),
+            # True when a merge put both sides of this segment in one account:
+            # the segment is closed by that account, not by a physical handoff.
+            "same_account_after_merge": (
+                loan["returned_at"] is None
+                and self._segment_same_account(conn, item, loan)
+                == (True, True)
+            ),
+            "is_current_custodian_segment": (
+                loan["returned_at"] is None and borrower_account == custodian_id
+            ),
             "pending_return_request": (
                 {
                     "id": pending_req["id"],
@@ -1369,9 +1920,10 @@ class SwapService:
         if item is None:
             raise ApiError(404, "COLLECTIBLE_NOT_FOUND", f"收藏品 {item_id} 不存在")
         all_loans = self._all_loans(conn, item_id)
-        active = [l for l in all_loans if l["returned_at"] is None]
+        active = self._active_loans(conn, item_id)
         latest = active[-1] if active else None
-        custodian_id = latest["borrower_id"] if latest is not None else item["holder_id"]
+        custodian_id = self._custodian_id(conn, item)
+        owner_id = self._account_id(conn, item["holder_id"])
         frozen = self._chain_is_frozen(conn, active, now)
         obligations = [self._loan_view(conn, item, l, now) for l in active]
 
@@ -1385,6 +1937,22 @@ class SwapService:
                 (latest["id"],),
             ).fetchone()
             custodian = self._holder_by_id(conn, custodian_id)
+            same_account, merge_involved = self._segment_same_account(
+                conn, item, latest
+            )
+            # Only a merge-induced coincidence is a same-account closing; an
+            # ordinary ownership move that happens to make the borrower the
+            # owner is still a physical return.
+            same_account_after_merge = same_account and merge_involved
+            if same_account_after_merge:
+                instruction = (
+                    "合档后本段还物双方属于同一账户：轮到该段时可由该账户直接结清，"
+                    "记录为同账户结清而非实物交接"
+                )
+            elif pending_req is not None:
+                instruction = "还物请求已发出，等待接收方本人接收"
+            else:
+                instruction = "实际保管人应发起还物，交给该接收方并由其本人接收"
             next_handoff = {
                 "type": "return",
                 "item_id": item_id,
@@ -1397,13 +1965,11 @@ class SwapService:
                     "name": receiver["name"] if receiver else None,
                 },
                 "loan_id": latest["id"],
+                "same_account": same_account,
+                "same_account_after_merge": same_account_after_merge,
                 "return_request_id": pending_req["id"] if pending_req else None,
                 "return_request_pending": pending_req is not None,
-                "instruction": (
-                    "还物请求已发出，等待接收方本人接收"
-                    if pending_req is not None
-                    else "实际保管人应发起还物，交给该接收方并由其本人接收"
-                ),
+                "instruction": instruction,
             }
 
         offers = [
@@ -1418,10 +1984,13 @@ class SwapService:
                 "id": r["id"],
                 "loan_id": r["loan_id"],
                 "to_holder_id": r["to_holder_id"],
+                "to_account_id": self._account_id(conn, r["to_holder_id"]),
                 "requested_by": r["requested_by"],
+                "requested_by_account_id": self._account_id(conn, r["requested_by"]),
                 "status": r["status"],
                 "created_at": iso(r["created_at"]),
                 "completed_at": iso(r["completed_at"]),
+                "completion_kind": r["completion_kind"],
                 "void_reason": r["void_reason"],
             }
             for r in conn.execute(
@@ -1429,12 +1998,12 @@ class SwapService:
                 (item_id,),
             ).fetchall()
         ]
-        owner = self._holder_by_id(conn, item["holder_id"])
+        owner = self._holder_by_id(conn, owner_id)
         custodian = self._holder_by_id(conn, custodian_id)
         return {
             "item_id": item_id,
             "on_loan": bool(active),
-            "owner": {"id": item["holder_id"], "name": owner["name"] if owner else None},
+            "owner": {"id": owner_id, "name": owner["name"] if owner else None},
             "custodian": {
                 "id": custodian_id,
                 "name": custodian["name"] if custodian else None,
@@ -1468,6 +2037,8 @@ class SwapService:
             target = self._holder_by_id(conn, to_holder_id)
             if target is None:
                 raise ApiError(404, "HOLDER_NOT_FOUND", f"持有人 {to_holder_id} 不存在")
+            if target["status"] == HOLDER_MERGED:
+                self._require_active_holder(conn, to_holder_id, "接收人")
             if target["id"] == actor["id"]:
                 raise ApiError(422, "CANNOT_LEND_TO_SELF", "不能向自己发起借出或转借")
 
@@ -1488,12 +2059,18 @@ class SwapService:
                 )
 
             # A member cannot become a borrower twice in an unsettled chain.
-            chain_borrowers = {l["borrower_id"] for l in active}
-            if target["id"] in chain_borrowers:
+            # Identity is resolved through merges: two profiles merged into one
+            # account count as the same member.
+            target_account = self._account_id(conn, target["id"])
+            chain_borrowers = {
+                self._account_id(conn, l["borrower_id"]) for l in active
+            }
+            if target_account in chain_borrowers:
                 raise ApiError(
                     409,
                     "BORROWER_ALREADY_IN_CHAIN",
-                    "该成员已经在尚未归还的借展链中担任过借方，不能再次成为借方",
+                    "该成员（含合档后的同一账户）已经在尚未归还的借展链中担任过借方，"
+                    "不能再次成为借方",
                 )
 
             parent = active[-1] if active else None
@@ -1611,15 +2188,17 @@ class SwapService:
                     "实物已不在邀约发起人手里，该邀约已作废",
                 )
 
-            chain_borrowers = {l["borrower_id"] for l in active}
-            if holder["id"] in chain_borrowers:
+            chain_borrowers = {
+                self._account_id(conn, l["borrower_id"]) for l in active
+            }
+            if self._account_id(conn, holder["id"]) in chain_borrowers:
                 self._void_offer(
                     conn, offer, now, REASON_BORROWER_IN_CHAIN, actor=holder["id"]
                 )
                 raise ApiError(
                     409,
                     "BORROWER_ALREADY_IN_CHAIN",
-                    "该成员已经在尚未归还的借展链中担任过借方",
+                    "该成员（含合档后的同一账户）已经在尚未归还的借展链中担任过借方",
                 )
 
             parent = active[-1] if active else None
@@ -1715,16 +2294,17 @@ class SwapService:
             item = self._collectible(conn, loan["item_id"])
 
             if self._is_root(loan):
-                # Root recall rights follow current ownership.
-                if holder["id"] != item["holder_id"]:
+                # Root recall rights follow current ownership (through merges).
+                if holder["id"] != self._account_id(conn, item["holder_id"]):
                     raise ApiError(
                         403, "NOT_RECALL_AUTHORIZED",
                         "只有藏品当前所有人能召回最初一笔借出（权利随所有权移交）",
                     )
-            elif holder["id"] != loan["lender_id"]:
+            elif holder["id"] != self._account_id(conn, loan["lender_id"]):
                 raise ApiError(
-                    403, "NOT_RECALL_AUTHORIZED",
-                    "只有该笔借出的出借方本人可以召回",
+                    403,
+                    "NOT_RECALL_AUTHORIZED",
+                    "只有该笔借出的出借方本人（或其合档后的账户）可以召回",
                 )
 
             if loan["recalled_at"] is not None:
@@ -1775,10 +2355,11 @@ class SwapService:
                 raise ApiError(
                     403,
                     "NOT_CUSTODIAN",
-                    "只有实际保管人可以发起还物",
+                    "只有实际保管人（或其合档后的账户）可以发起还物",
                 )
 
             receiver_id = self._return_receiver_id(conn, item, loan)
+            same_account = receiver_id == custodian_id
             existing = conn.execute(
                 "SELECT * FROM loan_return_requests WHERE loan_id = ? AND status = 'pending'",
                 (loan_id,),
@@ -1801,6 +2382,7 @@ class SwapService:
                 conn, now, "LOAN_RETURN_REQUESTED",
                 actor=holder["id"], item=item["id"], loan=loan_id,
                 request=req_id, to_holder=receiver_id,
+                same_account_after_merge=same_account,
             )
             return {
                 "id": req_id,
@@ -1809,6 +2391,10 @@ class SwapService:
                 "to_holder_id": receiver_id,
                 "requested_by": holder["id"],
                 "status": RETURN_PENDING,
+                "same_account": same_account,
+                "same_account_after_merge": same_account and self._is_merged(
+                    conn, loan["borrower_id"]
+                ),
                 "created_at": iso(now),
             }
 
@@ -1866,13 +2452,24 @@ class SwapService:
                     "还物接收方已变化（所有权移交），原还物请求失效",
                 )
 
+            # A merge can put both sides of this segment in one account.  Then
+            # closing it is a same-account settlement, not a physical handoff:
+            # the account closes exactly this segment when its turn comes and
+            # no item crosses between accounts.  Never crosses segments.
+            completion_kind = (
+                COMPLETION_SAME_ACCOUNT
+                if self._segment_same_account(conn, item, loan) == (True, True)
+                else COMPLETION_HANDOFF
+            )
+            same_account = completion_kind == COMPLETION_SAME_ACCOUNT
             conn.execute(
-                "UPDATE loans SET returned_at = ? WHERE id = ?", (now, loan["id"])
+                "UPDATE loans SET returned_at = ?, return_kind = ? WHERE id = ?",
+                (now, completion_kind, loan["id"]),
             )
             conn.execute(
-                "UPDATE loan_return_requests SET status = 'completed', completed_at = ? "
-                "WHERE id = ?",
-                (now, request_id),
+                "UPDATE loan_return_requests SET status = 'completed', completed_at = ?, "
+                "completion_kind = ? WHERE id = ?",
+                (now, completion_kind, request_id),
             )
             # Any offers that were still dangling for this custody period are
             # moot: the custodian physically gave the item back.
@@ -1888,7 +2485,8 @@ class SwapService:
                 conn, now, "LOAN_RETURN_COMPLETED",
                 actor=holder["id"], item=item["id"], loan=loan["id"],
                 request=request_id, from_holder=loan["borrower_id"],
-                to_holder=receiver_id,
+                to_holder=receiver_id, completion_kind=completion_kind,
+                same_account_after_merge=same_account,
             )
             return self._loan_chain_view(conn, item["id"], now)
 
