@@ -159,7 +159,10 @@ CREATE TABLE IF NOT EXISTS loans (
     custody_loan_id  TEXT REFERENCES loans(id),
     -- How this segment was closed: a physical HANDOFF, or SAME_ACCOUNT_AFTER_MERGE
     -- when a merge made borrower and return receiver the same account.
-    return_kind      TEXT
+    return_kind      TEXT,
+    -- Guarantee points agreed in the offer and frozen on acceptance; zero for
+    -- pre-feature rows (and whenever no guarantee was negotiated).
+    guarantee_amount INTEGER NOT NULL DEFAULT 0 CHECK (guarantee_amount >= 0)
 );
 
 -- At most one outstanding (unreturned) loan per sequence position per item.
@@ -190,6 +193,9 @@ CREATE TABLE IF NOT EXISTS loan_offers (
     -- The loan produced when this offer was accepted.
     accepted_loan_id TEXT REFERENCES loans(id),
     void_reason      TEXT,
+    -- Guarantee points the borrower freezes on acceptance.  Defaults to zero;
+    -- databases created before the feature migrate the column in with zero.
+    guarantee_amount INTEGER NOT NULL DEFAULT 0 CHECK (guarantee_amount >= 0),
     CHECK (status <> 'accepted' OR accepted_loan_id IS NOT NULL)
 );
 
@@ -230,6 +236,98 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_return_pending_per_loan
     ON loan_return_requests(loan_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_return_requests_status
     ON loan_return_requests(status);
+
+-- ---------------------------------------------------------------------------
+-- Guarantee points (担保积分).  Points are internal, group-only scrip: there
+-- is deliberately no payment, purchase or cash-out path.  Trustees grant
+-- points with an idempotent client reference; accepting a loan offer freezes
+-- the agreed guarantee out of the borrower's available balance; the freeze
+-- lasts until the 48-hour claim window lapses or a trustee settles a claim.
+--
+-- The ledger is append-only.  Merge never rewrites rows: an entry names the
+-- account that was active when it was written, and balances fold merged
+-- profiles together through the holders.resolution chain, exactly like
+-- ownership and custody do.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS trustees (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    token       TEXT NOT NULL UNIQUE,
+    created_at  REAL NOT NULL,
+    -- NULL for the bootstrap trustee (created before any trustee existed).
+    created_by  TEXT REFERENCES trustees(id)
+);
+
+CREATE TABLE IF NOT EXISTS point_ledger (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          REAL NOT NULL,
+    -- Effective account owning the entry; merged-away profiles keep their own
+    -- historical rows and fold into the survivor via resolution.
+    account_id  TEXT NOT NULL REFERENCES holders(id),
+    kind        TEXT NOT NULL
+                CHECK (kind IN ('grant','freeze','release','payout','refund')),
+    amount      INTEGER NOT NULL CHECK (amount > 0),
+    -- 'grant' rows carry the trustee's client reference; escrow-driven rows
+    -- carry ref_kind = 'escrow' and the escrow id.
+    ref_kind    TEXT,
+    ref_id      TEXT,
+    detail      TEXT NOT NULL DEFAULT '{}'
+);
+
+-- A grant reference settles exactly once, globally.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_point_grant_ref
+    ON point_ledger(ref_id) WHERE kind = 'grant';
+-- Hard backstop: one freeze / release / payout / refund entry per escrow each,
+-- so no interleaving can ever double-freeze or double-pay.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_point_escrow_entry
+    ON point_ledger(ref_id, kind) WHERE ref_kind = 'escrow';
+CREATE INDEX IF NOT EXISTS idx_point_ledger_account ON point_ledger(account_id, id);
+
+-- One frozen guarantee per loan segment.  The row is created only when the
+-- accepted guarantee amount is positive; a zero guarantee needs no escrow.
+CREATE TABLE IF NOT EXISTS point_escrows (
+    id                 TEXT PRIMARY KEY,
+    loan_id            TEXT NOT NULL UNIQUE REFERENCES loans(id),
+    item_id            TEXT NOT NULL REFERENCES collectibles(id),
+    amount             INTEGER NOT NULL CHECK (amount > 0),
+    -- Snapshot parties.  ``borrower_id`` is the segment borrower whose points
+    -- are frozen; ``return_receiver_id`` is the person who physically receives
+    -- the return and therefore owns the claim right (set at return time,
+    -- because root-loan receivers follow ownership and may change beforehand).
+    borrower_id        TEXT NOT NULL REFERENCES holders(id),
+    return_receiver_id TEXT REFERENCES holders(id),
+    status             TEXT NOT NULL
+                       CHECK (status IN ('frozen','released','resolved')),
+    frozen_at          REAL NOT NULL,
+    returned_at        REAL,
+    claim_deadline     REAL,
+    released_at        REAL,
+    resolved_at        REAL,
+    release_reason     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_escrows_status ON point_escrows(status, claim_deadline);
+CREATE INDEX IF NOT EXISTS idx_escrows_borrower ON point_escrows(borrower_id);
+
+CREATE TABLE IF NOT EXISTS loan_claims (
+    id              TEXT PRIMARY KEY,
+    escrow_id       TEXT NOT NULL UNIQUE REFERENCES point_escrows(id),
+    loan_id         TEXT NOT NULL REFERENCES loans(id),
+    -- Snapshot of the return receiver who filed; rights resolve through merges.
+    claimant_id     TEXT NOT NULL REFERENCES holders(id),
+    amount          INTEGER NOT NULL CHECK (amount > 0),
+    description     TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('open','approved','rejected')),
+    created_at      REAL NOT NULL,
+    decided_at      REAL,
+    decided_by      TEXT REFERENCES trustees(id),
+    approved_amount INTEGER,
+    decision_note   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_claims_status ON loan_claims(status);
+CREATE INDEX IF NOT EXISTS idx_claims_loan ON loan_claims(loan_id);
 """
 
 
@@ -255,6 +353,7 @@ def init_db(path: str | Path) -> None:
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(SCHEMA)
         _migrate_holder_merge_columns(conn)
+        _migrate_guarantee_columns(conn)
     finally:
         conn.close()
 
@@ -276,6 +375,26 @@ def _migrate_holder_merge_columns(conn: sqlite3.Connection) -> None:
     rr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loan_return_requests)")}
     if "completion_kind" not in rr_cols:
         conn.execute("ALTER TABLE loan_return_requests ADD COLUMN completion_kind TEXT")
+
+
+def _migrate_guarantee_columns(conn: sqlite3.Connection) -> None:
+    """Bring an older database up to the guarantee-points schema.
+
+    Existing offers and loan segments default to a zero guarantee, exactly as
+    the feature spec requires for records created before it existed.
+    """
+    offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loan_offers)")}
+    if "guarantee_amount" not in offer_cols:
+        conn.execute(
+            "ALTER TABLE loan_offers ADD COLUMN guarantee_amount "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+    loan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(loans)")}
+    if "guarantee_amount" not in loan_cols:
+        conn.execute(
+            "ALTER TABLE loans ADD COLUMN guarantee_amount "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 @contextmanager

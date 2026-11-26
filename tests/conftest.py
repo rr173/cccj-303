@@ -129,3 +129,72 @@ def loan_chain(client, item_id):
     r = client.get(f"/collectibles/{item_id}/loans")
     assert r.status_code == 200, r.text
     return r.json()
+
+
+# -- guarantee-points helpers ---------------------------------------------- #
+
+
+def make_trustee(client, name="director", token=None):
+    headers = {"X-Trustee-Token": token} if token else {}
+    r = client.post("/trustees", json={"name": name}, headers=headers)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def grant_points(client, trustee_token, holder_id, amount, reference):
+    return client.post(
+        "/points/grants",
+        json={"holder_id": holder_id, "amount": amount, "reference": reference},
+        headers={"X-Trustee-Token": trustee_token},
+    )
+
+
+def my_points(client, token):
+    r = client.get("/points/me", headers={"X-Holder-Token": token})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def offer_loan_guaranteed(
+    client, token, item_id, to_holder_id, guarantee_amount, ttl_seconds=3600
+):
+    return client.post(
+        "/loans/offers",
+        json={
+            "item_id": item_id,
+            "to_holder_id": to_holder_id,
+            "ttl_seconds": ttl_seconds,
+            "guarantee_amount": guarantee_amount,
+        },
+        headers={"X-Holder-Token": token},
+    )
+
+
+def file_claim(client, token, loan_id, amount, description="发现损坏"):
+    return client.post(
+        f"/loans/{loan_id}/claims",
+        json={"amount": amount, "description": description},
+        headers={"X-Holder-Token": token},
+    )
+
+
+def decide_claim(client, trustee_token, claim_id, decision, approved_amount=None, note=None):
+    body: dict = {"decision": decision}
+    if approved_amount is not None:
+        body["approved_amount"] = approved_amount
+    if note is not None:
+        body["note"] = note
+    return client.post(
+        f"/claims/{claim_id}/decision",
+        json=body,
+        headers={"X-Trustee-Token": trustee_token},
+    )
+
+
+def guarantee_view(client, loan_id, holder_token=None, trustee_token=None):
+    headers = {}
+    if holder_token:
+        headers["X-Holder-Token"] = holder_token
+    if trustee_token:
+        headers["X-Trustee-Token"] = trustee_token
+    return client.get(f"/loans/{loan_id}/guarantee", headers=headers)

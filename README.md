@@ -131,9 +131,9 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 | POST | `/proposals/{id}/confirm` | 以参与者本人身份确认 |
 | POST | `/proposals/{id}/withdraw` | 撤回**自己**的确认，结束整案 |
 | POST | `/proposals/{id}/reject` | 拒绝，结束整案 |
-| POST | `/tick` | 结算所有已到截止的提案与借展邀约、冻结逾期/召回借展链 |
+| POST | `/tick` | 结算所有已到截止的提案与借展邀约、冻结逾期/召回借展链、释放到期未报案担保 |
 | GET | `/clock` / POST `/clock` | 读取 / 设置本地时钟 |
-| GET | `/health` | 健康检查与各状态提案、借展计数 |
+| GET | `/health` | 健康检查与各状态提案、借展与担保积分计数 |
 
 ### 错误码
 
@@ -148,7 +148,7 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 
 ## 测试覆盖
 
-`tests/` 中 59 个测试。互换部分（20 个）重点覆盖需求中的边界：
+`tests/` 中 80 个测试。互换部分（20 个）重点覆盖需求中的边界：
 
 - 三人循环一次性交割；少于三人 / 重复持有人被拒；
 - 不能替别人确认；
@@ -188,18 +188,32 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 - 重启后停用令牌仍被拒、旧编号仍解析到有效账户；SQLite 中合档图为森林、
   无已停用档案持有藏品或参与未完成提案。
 
+担保积分部分（21 个，`test_guarantee_points.py`）覆盖：
+
+- 理事令牌独立、首位免令牌引导；发放必须正整数、编号幂等，改金额/收款人拒绝；
+- 担保额缺省为零、旧库迁移按零处理；余额不足拒交接且邀约仍有效，足额后可接收；
+- 冻结只在接收成功的同事务发生；各段担保独立，召回/逾期/下游还物不影响上游；
+- 48 小时窗口：临界时刻报案规则、未报案由 sweep 全额退回、停机跨截止后首次查询即正确；
+- 仅实际接收人可报案、金额 ≤ 担保额、每段一笔；还物后所有权再变不转移索赔权；
+- 理事拒赔全退、部分核准（赔付接收人+余额退借方）、重复结案不重复付款；
+- 同账户合档结清当场全退、无索赔窗口；合档折叠余额与在保担保、已成案索赔不失效、
+  赔付与退还各入账一次；担保状态仅当事人与理事可见；
+- 多线程竞争：并行接收只冻结一次、并行结案只付一次、报案与到点 sweep 不重复释放，
+  并直接核对 SQLite 中账本与 escrow 的唯一约束不变量。
+
 ## 项目结构
 
 ```
 app/
   clock.py    可控制时钟
   db.py       SQLite 模式、连接与 BEGIN IMMEDIATE 事务（含启动迁移）
-  service.py  领域逻辑与全部规则（循环互换 + 巡回借展 + 合档）
+  service.py  领域逻辑与全部规则（循环互换 + 巡回借展 + 合档 + 担保积分）
   main.py     FastAPI 路由与错误处理
-demo.py       端到端演示（相交方案 + 跨方案释放）
-demo_loans.py 巡回借展端到端演示（借出/转借/召回/逾期/还物/交割竞争）
-demo_merge.py 合档端到端演示（双账户、同账户结清、链式合档）
-tests/        测试（59 个）
+demo.py        端到端演示（相交方案 + 跨方案释放）
+demo_loans.py  巡回借展端到端演示（借出/转借/召回/逾期/还物/交割竞争）
+demo_merge.py  合档端到端演示（双账户、同账户结清、链式合档）
+demo_points.py 担保积分端到端演示（发放幂等、冻结、索赔、到期释放、合档结清）
+tests/         测试（80 个）
 ```
 
 ---
@@ -257,7 +271,7 @@ tests/        测试（59 个）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/loans/offers` | 发起借出/转借：`{item_id, to_holder_id, expires_at? 或 ttl_seconds?}` |
+| POST | `/loans/offers` | 发起借出/转借：`{item_id, to_holder_id, expires_at? 或 ttl_seconds?, guarantee_amount?}` |
 | GET | `/loans/offers?item_id=&status=` | 列出邀约（含 `accepted/expired/void` 历史） |
 | POST | `/loans/offers/{id}/accept` | **接收人本人**接受，完成实物交接并返回新借展段 |
 | GET | `/collectibles/{id}/loans` | 借展链总览：所有人、实际保管人、每段未履行责任、`next_handoff` |
@@ -407,4 +421,120 @@ SQLite 是唯一线性化点，结果等价于某个完整先后顺序：
 .venv/bin/python demo_merge.py http://127.0.0.1:8000
 # 合档专项测试（含并发合档、合档 vs 交割、重启恢复、SQLite 不变量）
 .venv/bin/python -m pytest tests/test_merge.py -q
+```
+
+---
+
+# 担保积分（guarantee points）
+
+借展物品归还后若发现损坏，接收人可以用**借方在接收邀约时冻结的担保积分**
+结算赔偿。积分只在小组内部流通：**没有任何购买、支付或提现接口**，积分只能
+由理事发放、因担保而冻结、在索赔结案或到期后回到会员账上。
+
+## 角色与发放
+
+- **理事（trustee）** 使用独立于会员令牌的 `X-Trustee-Token`。第一位理事
+  免令牌引导（`POST /trustees`），之后新增理事必须出示已有理事令牌；理事
+  令牌不能用于任何会员操作，会员令牌也不能充当理事令牌。
+- 理事给会员发放**正整数**积分，每次发放带客户端生成的唯一**发放编号**
+  `reference`：同一编号只生效一次；原样重放返回 `idempotent_replay=true`
+  且余额不变；重用编号但更换收款人或金额一律 `409 GRANT_REFERENCE_CONFLICT`。
+- 会员凭自己的会员令牌 `GET /points/me` 查询**可用积分**与**冻结积分**；
+  理事可经 `GET /holders/{id}/points` 查任意会员。
+
+## 担保的生命周期
+
+1. **邀约约定担保额**：`POST /loans/offers` 新增非负整数 `guarantee_amount`，
+   缺省为零；升级前的历史邀约与借段按零处理（启动迁移补列）。
+2. **接收成功才冻结**：接收邀约的同一事务内，从**该段借方（接收人）**的可用
+   积分中冻结约定金额并建立一笔担保（escrow）。可用积分不足时交接整体失败、
+   返回 `409 INSUFFICIENT_POINTS`（附可用额与缺口），**邀约保持有效**，积分
+   充足后可再接收；不会出现积分已动而交接未成的中间状态。
+3. **各段独立**：每段借展/转借的担保互相独立。召回、逾期或下游还物都**不**
+   解除上游担保；互换（循环交割）不结算任何借展积分。
+4. **48 小时索赔期**：实物还物被接收成功的一刻起，**实际接收还物的人**有
+   48 小时为该段提交**一笔**索赔（正整数金额、不超过担保额、必须说明损坏）。
+   - 截止时刻及之后不能新报案；未报案的担保在截止后由确定性 sweep **全额
+     退回借方**（即使服务停机跨过截止时间，下一次查询或动用积分也会在事务
+     内先补做这次结算）。
+   - 已报案的担保继续冻结，直到理事结案。
+5. **理事结案**：可拒赔（担保全额退借方），或核准一个**不超过索赔额**的整数
+   金额——核准部分赔付给该次还物的接收人，其余退给该段借方。重复结案返回
+   `409 CLAIM_ALREADY_DECIDED`，钱只会动一次。
+6. **同账户结清不进索赔期**：按既有合档规则完成的同账户结清
+   （`SAME_ACCOUNT_AFTER_MERGE`）不是实物交接，担保在当场**全额退回**，
+   不开放索赔窗口。
+7. **还物后换主不转移索赔权**：索赔权固定给实际接收还物时记录的接收人；其后
+   的互换交割只改所有权，不改变该段担保的当事人与索赔权。
+
+## 合档时的积分规则
+
+合档不重写任何历史编号，所有当前权利通过 `merged_into` 链解析到最终有效账户：
+
+- 两账户的**可用积分**并入保留账户（账本按有效账户折叠计算）；
+- 尚未结清的担保（冻结）随该段借方的有效账户继续存在，**期限不重置**；
+- 索赔办理权归实际接收人合档后的有效账户，**已成案的索赔不因合档失效**；
+- 若核准赔付与退还最终落到同一账户，赔付与退还仍各自只入账一次（账本上每笔
+  escrow 的 freeze/payout/refund/release 各至多一行，由部分唯一索引兜底）。
+
+## 担保积分 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/trustees` | 建立理事（首个免令牌；其后需 `X-Trustee-Token`），令牌只返回一次 |
+| GET | `/trustees` | 列出理事（不含令牌） |
+| POST | `/points/grants` | 理事发放正整数积分；`reference` 幂等，改收款人/金额拒绝 |
+| GET | `/points/me` | 会员查本人可用/冻结积分与在保担保清单 |
+| GET | `/holders/{id}/points` | 理事查任意会员积分 |
+| POST | `/loans/offers` | 发起邀约，新增可选 `guarantee_amount`（非负整数，缺省 0） |
+| GET | `/loans/{id}/guarantee` | 该段担保状态/截止时间/当时当事人/当前办理方/结案金额 |
+| POST | `/loans/{id}/claims` | 实际接收人在 48 小时内报案（正整数、≤担保额、附说明） |
+| GET | `/claims` | 理事查看全部索赔（可按 `status` 过滤） |
+| GET | `/claims/me` | 会员查归属于本人当前账户的索赔 |
+| POST | `/claims/{id}/decision` | 理事 `approved`（核准额 ≤ 索赔额）或 `rejected` |
+
+`GET /loans/{id}` 与邀约/借展链视图只暴露 `guarantee_amount` 数值；完整担保
+状态（窗口、当事人、索赔、结案金额）走 `/loans/{id}/guarantee`，且**仅该段
+借方、实际还物接收方与理事**可读，无关会员得到 `403 NOT_GUARANTEE_PARTY`。
+
+### 担保积分错误码
+
+`MISSING_TRUSTEE_TOKEN` `INVALID_TRUSTEE_TOKEN` `INVALID_POINT_AMOUNT`
+`MISSING_GRANT_REFERENCE` `GRANT_REFERENCE_CONFLICT` `INVALID_GUARANTEE_AMOUNT`
+`INSUFFICIENT_POINTS` `NO_GUARANTEE` `GUARANTEE_CLOSED` `NO_CLAIM_WINDOW`
+`CLAIM_WINDOW_CLOSED` `NOT_CLAIM_AUTHORIZED` `CLAIM_ALREADY_FILED`
+`CLAIM_EXCEEDS_GUARANTEE` `INVALID_CLAIM_AMOUNT` `MISSING_CLAIM_DESCRIPTION`
+`CLAIM_NOT_FOUND` `CLAIM_ALREADY_DECIDED` `INVALID_CLAIM_DECISION`
+`INVALID_APPROVED_AMOUNT` `APPROVAL_EXCEEDS_CLAIM` `NOT_GUARANTEE_PARTY`。
+
+## 存储与线性化
+
+新增四张表（见 `app/db.py`，旧库经启动迁移自动升级）：
+
+| 表 | 作用 |
+| --- | --- |
+| `trustees` | 理事与独立令牌（首个为引导理事） |
+| `point_ledger` | 只追加的积分账本：`grant/freeze/release/payout/refund` |
+| `point_escrows` | 每段借展至多一笔担保：`frozen/released/resolved` |
+| `loan_claims` | 每笔担保至多一条索赔及其结案结果 |
+
+所有积分操作仍在 `BEGIN IMMEDIATE` 事务内、时钟在事务内部读取，sweep
+（`_sweep_points`）在每个请求事务开头确定性地把到期未报案的担保退回。数据库
+层面的硬约束保证任何竞争下都不会重复冻结、付款或返还：
+
+- `uq_point_grant_ref`：发放编号全局唯一，一笔发放只入账一次；
+- `uq_point_escrow_entry`：同一笔担保的 freeze/release/payout/refund 各至多一行；
+- `point_escrows.loan_id UNIQUE`：一段借展至多一笔担保（配合借贷侧
+  `uq_offer_accepted_per_custody`，交接与冻结同生共死）；
+- `loan_claims.escrow_id UNIQUE`：一笔担保至多一条索赔。
+
+## 可复跑的担保积分验证
+
+```bash
+# 服务端（另开终端）
+.venv/bin/uvicorn app.main:app --port 8000
+# 端到端演示：发放幂等、不足额拒交接、48 小时索赔、部分核准、到期自动退回、合档同账户结清
+.venv/bin/python demo_points.py http://127.0.0.1:8000
+# 专项测试（20 个，含多线程竞争与 SQLite 不变量核对）
+.venv/bin/python -m pytest tests/test_guarantee_points.py -q
 ```

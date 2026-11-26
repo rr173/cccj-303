@@ -65,6 +65,30 @@ class LoanOfferCreate(BaseModel):
     to_holder_id: str = Field(min_length=1)
     expires_at: str | float | None = None
     ttl_seconds: float | None = Field(default=None, gt=0)
+    # Guarantee points the borrower freezes on acceptance.  Zero (the default)
+    # means no guarantee; must be a non-negative integer.
+    guarantee_amount: int = Field(default=0, ge=0)
+
+
+class TrusteeCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class PointGrant(BaseModel):
+    holder_id: str = Field(min_length=1)
+    amount: int = Field(gt=0)  # grants are always positive integers
+    reference: str = Field(min_length=1, max_length=128)
+
+
+class ClaimCreate(BaseModel):
+    amount: int
+    description: str = Field(min_length=1, max_length=2000)
+
+
+class ClaimDecision(BaseModel):
+    decision: str
+    approved_amount: int | None = None
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class ClockSet(BaseModel):
@@ -230,6 +254,7 @@ def create_app(
             body.to_holder_id,
             body.expires_at,
             body.ttl_seconds,
+            body.guarantee_amount,
         )
 
     @app.get("/loans/offers")
@@ -283,6 +308,110 @@ def create_app(
         """Only the return receiver can complete the physical return."""
         return service.accept_return(token_header(x_holder_token), request_id)
 
+    # -- guarantee points (担保积分) --------------------------------------- #
+
+    @app.post("/trustees", status_code=201)
+    def create_trustee(
+        body: TrusteeCreate,
+        x_trustee_token: str | None = Header(default=None),
+    ) -> dict:
+        """Create a trustee.
+
+        The first trustee bootstraps without a token; every later one
+        requires an existing ``X-Trustee-Token``.  Trustee tokens are
+        independent of member (``X-Holder-Token``) credentials.
+        """
+        return service.create_trustee(x_trustee_token, body.name)
+
+    @app.get("/trustees")
+    def list_trustees() -> list[dict]:
+        return service.list_trustees()
+
+    @app.post("/points/grants", status_code=201)
+    def grant_points(
+        body: PointGrant,
+        x_trustee_token: str | None = Header(default=None),
+    ) -> dict:
+        """Trustee grants positive integer points; a reference settles once."""
+        return service.grant_points(
+            token_header(x_trustee_token),
+            body.holder_id,
+            body.amount,
+            body.reference,
+        )
+
+    @app.get("/points/me")
+    def my_points(
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """A member's own available and frozen guarantee points."""
+        return service.get_my_points(token_header(x_holder_token))
+
+    @app.get("/holders/{holder_id}/points")
+    def holder_points(
+        holder_id: str,
+        x_trustee_token: str | None = Header(default=None),
+    ) -> dict:
+        """Trustee-only view of any member's available and frozen points."""
+        return service.get_holder_points(
+            token_header(x_trustee_token), holder_id
+        )
+
+    @app.post("/loans/{loan_id}/claims", status_code=201)
+    def file_claim(
+        loan_id: str,
+        body: ClaimCreate,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """The actual return receiver files one damage claim within 48 hours."""
+        return service.file_claim(
+            token_header(x_holder_token),
+            loan_id,
+            body.amount,
+            body.description,
+        )
+
+    @app.get("/claims")
+    def list_claims(
+        status: str | None = Query(default=None),
+        x_trustee_token: str | None = Header(default=None),
+    ) -> list[dict]:
+        return service.list_claims(token_header(x_trustee_token), status)
+
+    @app.get("/claims/me")
+    def list_my_claims(
+        x_holder_token: str | None = Header(default=None),
+    ) -> list[dict]:
+        """Claims whose claim right belongs to the caller's current account."""
+        return service.list_my_claims(token_header(x_holder_token))
+
+    @app.post("/claims/{claim_id}/decision")
+    def decide_claim(
+        claim_id: str,
+        body: ClaimDecision,
+        x_trustee_token: str | None = Header(default=None),
+    ) -> dict:
+        """Trustee rejects a claim or approves an integer amount within it."""
+        return service.decide_claim(
+            token_header(x_trustee_token),
+            claim_id,
+            body.decision,
+            body.approved_amount,
+            body.note,
+        )
+
+    @app.get("/loans/{loan_id}/guarantee")
+    def get_guarantee(
+        loan_id: str,
+        x_holder_token: str | None = Header(default=None),
+        x_trustee_token: str | None = Header(default=None),
+    ) -> dict:
+        """Guarantee state visible to the borrower, the return receiver and
+        trustees only -- never to unrelated members."""
+        return service.get_guarantee(
+            loan_id, x_holder_token, x_trustee_token
+        )
+
     # -- clock / housekeeping --------------------------------------------- #
 
     @app.get("/clock")
@@ -298,19 +427,25 @@ def create_app(
             clock.set_real()
         elif body.mode == "fixed":
             if body.now is None:
-                raise ApiError(422, "MISSING_NOW", "fixed 模式需要 now")
-            try:
-                clock.set_fixed(parse_epoch(body.now))
-            except (ValueError, TypeError) as exc:
-                raise ApiError(422, "INVALID_NOW", f"now 无法解析: {exc}")
+                if body.advance_seconds is None:
+                    raise ApiError(422, "MISSING_NOW", "fixed 模式需要 now")
+                # Advance-only: keep the currently pinned instant and move it.
+                clock.advance(body.advance_seconds)
+            else:
+                try:
+                    clock.set_fixed(parse_epoch(body.now))
+                except (ValueError, TypeError) as exc:
+                    raise ApiError(422, "INVALID_NOW", f"now 无法解析: {exc}")
+                if body.advance_seconds is not None:
+                    clock.advance(body.advance_seconds)
         elif body.mode == "offset":
             if body.offset_seconds is None:
                 raise ApiError(422, "MISSING_OFFSET", "offset 模式需要 offset_seconds")
             clock.set_offset(body.offset_seconds)
+            if body.advance_seconds is not None:
+                clock.advance(body.advance_seconds)
         else:
             raise ApiError(422, "INVALID_CLOCK_MODE", "mode 必须是 real / fixed / offset")
-        if body.advance_seconds is not None:
-            clock.advance(body.advance_seconds)
         described = clock.describe()
         try:
             tick = service.tick()

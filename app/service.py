@@ -81,6 +81,28 @@ HOLDER_MERGED = "merged"
 COMPLETION_HANDOFF = "HANDOFF"
 COMPLETION_SAME_ACCOUNT = "SAME_ACCOUNT_AFTER_MERGE"
 
+# Guarantee points (担保积分).  Points are internal scrip with no payment path.
+CLAIM_WINDOW_SECONDS = 48 * 3600
+
+ESCROW_FROZEN = "frozen"
+ESCROW_RELEASED = "released"
+ESCROW_RESOLVED = "resolved"
+CLAIM_OPEN = "open"
+CLAIM_APPROVED = "approved"
+CLAIM_REJECTED = "rejected"
+
+# Ledger entry kinds.  Every amount stored is a positive integer; the signed
+# contribution to an account's balance is encoded by ``kind``.
+LEDGER_GRANT = "grant"      # +points, issued by a trustee
+LEDGER_FREEZE = "freeze"    # -available, moved into a segment escrow
+LEDGER_RELEASE = "release"  # +available, escrow unfrozen back to the borrower
+LEDGER_PAYOUT = "payout"    # +available, approved claim paid to the return receiver
+LEDGER_REFUND = "refund"    # +available, remainder returned to the borrower
+
+# Why an escrow was released without a trustee decision.
+RELEASE_NO_CLAIM = "NO_CLAIM_WITHIN_48H"
+RELEASE_SAME_ACCOUNT = "SAME_ACCOUNT_AFTER_MERGE"
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -446,10 +468,12 @@ class SwapService:
             expired.append(updated["id"])
         invalidated = self._scan_invalidations(conn, now)
         loans_swept = self._sweep_loans(conn, now)
+        points_swept = self._sweep_points(conn, now)
         return {
             "expired": expired,
             "invalidated": invalidated,
             **loans_swept,
+            **points_swept,
         }
 
     # -- serialisation / presentation -------------------------------------- #
@@ -699,6 +723,27 @@ class SwapService:
                     ).fetchone()["c"],
                     "pending_offers": conn.execute(
                         "SELECT COUNT(*) AS c FROM loan_offers WHERE status = 'pending'"
+                    ).fetchone()["c"],
+                },
+                "guarantee_points": {
+                    "trustees": conn.execute(
+                        "SELECT COUNT(*) AS c FROM trustees"
+                    ).fetchone()["c"],
+                    "escrows_frozen": conn.execute(
+                        "SELECT COUNT(*) AS c FROM point_escrows WHERE status = ?",
+                        (ESCROW_FROZEN,),
+                    ).fetchone()["c"],
+                    "escrows_released": conn.execute(
+                        "SELECT COUNT(*) AS c FROM point_escrows WHERE status = ?",
+                        (ESCROW_RELEASED,),
+                    ).fetchone()["c"],
+                    "escrows_resolved": conn.execute(
+                        "SELECT COUNT(*) AS c FROM point_escrows WHERE status = ?",
+                        (ESCROW_RESOLVED,),
+                    ).fetchone()["c"],
+                    "claims_open": conn.execute(
+                        "SELECT COUNT(*) AS c FROM loan_claims WHERE status = ?",
+                        (CLAIM_OPEN,),
                     ).fetchone()["c"],
                 },
             }
@@ -1827,6 +1872,7 @@ class SwapService:
             "responded_at": iso(offer["responded_at"]),
             "accepted_loan_id": offer["accepted_loan_id"],
             "void_reason": offer["void_reason"],
+            "guarantee_amount": int(offer["guarantee_amount"] or 0),
             "parent_due_at": iso(parent["due_at"]) if parent else None,
         }
 
@@ -1885,6 +1931,10 @@ class SwapService:
             "return_kind": loan["return_kind"],
             "status": "returned" if loan["returned_at"] is not None else "active",
             "frozen": frozen and loan["returned_at"] is None,
+            # Guarantee points negotiated for this segment (zero when none).
+            # The full escrow state (window, parties, claim, settlement) is
+            # exposed through GET /loans/{id}/guarantee to authorised members.
+            "guarantee_amount": int(loan["guarantee_amount"] or 0),
             # ... and who may act on it now.
             "current_borrower_id": borrower_account if loan["returned_at"] is None else None,
             "return_receiver": {
@@ -2026,6 +2076,7 @@ class SwapService:
         to_holder_id: str,
         expires_at: str | float | None,
         ttl_seconds: float | None,
+        guarantee_amount: int = 0,
     ) -> dict:
         with serialized_tx(self.db_path) as conn:
             now = self._now()
@@ -2041,6 +2092,16 @@ class SwapService:
                 self._require_active_holder(conn, to_holder_id, "接收人")
             if target["id"] == actor["id"]:
                 raise ApiError(422, "CANNOT_LEND_TO_SELF", "不能向自己发起借出或转借")
+            if not isinstance(guarantee_amount, int) or isinstance(guarantee_amount, bool):
+                raise ApiError(
+                    422, "INVALID_GUARANTEE_AMOUNT",
+                    "担保额必须是零或正整数积分",
+                )
+            if guarantee_amount < 0:
+                raise ApiError(
+                    422, "INVALID_GUARANTEE_AMOUNT",
+                    "担保额不能为负；缺省为零",
+                )
 
             custodian_id = self._custodian_id(conn, item)
             if actor["id"] != custodian_id:
@@ -2108,12 +2169,13 @@ class SwapService:
             offer_id = "L-" + uuid.uuid4().hex[:12]
             conn.execute(
                 "INSERT INTO loan_offers (id, item_id, from_holder_id, to_holder_id, "
-                "parent_loan_id, custody_loan_id, status, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                "parent_loan_id, custody_loan_id, status, created_at, expires_at, "
+                "guarantee_amount) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
                 (
                     offer_id, item_id, actor["id"], target["id"],
                     parent["id"] if parent is not None else None,
-                    custody_loan_id, now, deadline,
+                    custody_loan_id, now, deadline, int(guarantee_amount),
                 ),
             )
             self._log(
@@ -2124,6 +2186,7 @@ class SwapService:
                 offer_kind="reloan" if parent is not None else "loan",
                 expires_at=iso(deadline),
                 parent_loan=parent["id"] if parent is not None else None,
+                guarantee_amount=int(guarantee_amount),
             )
             return self._offer_view(
                 conn,
@@ -2222,16 +2285,39 @@ class SwapService:
                 ).fetchone()["s"]
             )
             loan_id = "LN-" + uuid.uuid4().hex[:12]
+            guarantee_amount = int(offer["guarantee_amount"] or 0)
+            # Freeze the agreed guarantee out of the *borrower's* (the accepting
+            # holder's) available points.  A shortage aborts the whole handoff:
+            # the offer stays pending and can be accepted again once the member
+            # has enough points.  All of this is one transaction, so a balance
+            # can never change without the handoff also succeeding (or vice
+            # versa).
+            if guarantee_amount > 0:
+                available = self._available_points(conn, holder["id"])
+                if available < guarantee_amount:
+                    raise ApiError(
+                        409,
+                        "INSUFFICIENT_POINTS",
+                        "可用积分不足，无法冻结本邀约约定的担保额；"
+                        "邀约仍有效，积分充足后可再接收",
+                        extra={
+                            "offer_id": offer["id"],
+                            "guarantee_amount": guarantee_amount,
+                            "available_points": available,
+                            "shortfall": guarantee_amount - available,
+                        },
+                    )
             try:
                 conn.execute(
                     "INSERT INTO loans (id, item_id, seq, parent_loan_id, lender_id, "
-                    "borrower_id, created_at, due_at, custody_loan_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "borrower_id, created_at, due_at, custody_loan_id, guarantee_amount) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         loan_id, item["id"], next_seq,
                         parent["id"] if parent is not None else None,
                         custodian_id, holder["id"], now, offer["expires_at"],
                         parent["id"] if parent is not None else None,
+                        guarantee_amount,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -2239,6 +2325,31 @@ class SwapService:
                     409, "HANDOFF_ALREADY_COMPLETED",
                     "本段保管期已有一次交接成功，不能再次交接",
                 ) from exc
+
+            if guarantee_amount > 0:
+                escrow_id = "E-" + uuid.uuid4().hex[:12]
+                conn.execute(
+                    "INSERT INTO point_escrows (id, loan_id, item_id, amount, "
+                    "borrower_id, status, frozen_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        escrow_id, loan_id, item["id"], guarantee_amount,
+                        holder["id"], ESCROW_FROZEN, now,
+                    ),
+                )
+                self._ledger(
+                    conn, now, holder["id"], LEDGER_FREEZE, guarantee_amount,
+                    ref_kind="escrow", ref_id=escrow_id,
+                    detail={
+                        "loan_id": loan_id, "offer_id": offer["id"],
+                        "item_id": item["id"],
+                    },
+                )
+                self._log(
+                    conn, now, "GUARANTEE_FROZEN",
+                    actor=holder["id"], escrow=escrow_id, loan=loan_id,
+                    item=item["id"], amount=guarantee_amount,
+                )
 
             conn.execute(
                 "UPDATE loan_offers SET status = 'accepted', responded_at = ?, "
@@ -2271,12 +2382,12 @@ class SwapService:
                     )
 
             self._log(
-                conn, now,
-                "LOAN_HANDOFF_ACCEPTED",
+                conn, now, "LOAN_HANDOFF_ACCEPTED",
                 actor=holder["id"], item=item["id"], offer=offer_id, loan=loan_id,
                 offer_kind="reloan" if parent is not None else "loan",
                 from_holder=custodian_id, to_holder=holder["id"],
                 due_at=iso(offer["expires_at"]),
+                guarantee_amount=guarantee_amount,
             )
             loan = self._loan(conn, loan_id)
             return self._loan_view(conn, item, loan, now)
@@ -2471,6 +2582,32 @@ class SwapService:
                 "completion_kind = ? WHERE id = ?",
                 (now, completion_kind, request_id),
             )
+            # Guarantee handling for this segment.
+            # * A physical return opens a 48h claim window for the receiver who
+            #   just accepted the item; the freeze stays until the window lapses
+            #   or a trustee settles a claim.
+            # * A same-account settlement is not a physical handoff: the full
+            #   guarantee goes straight back and no claim window exists.
+            escrow = self._escrow_for_loan(conn, loan["id"])
+            if escrow is not None:
+                if same_account:
+                    self._release_escrow(
+                        conn, escrow, now, RELEASE_SAME_ACCOUNT,
+                        receiver_id=receiver_id,
+                    )
+                else:
+                    deadline = now + CLAIM_WINDOW_SECONDS
+                    conn.execute(
+                        "UPDATE point_escrows SET returned_at = ?, claim_deadline = ?, "
+                        "return_receiver_id = ? WHERE id = ?",
+                        (now, deadline, receiver_id, escrow["id"]),
+                    )
+                    self._log(
+                        conn, now, "GUARANTEE_WINDOW_OPENED",
+                        actor=holder["id"], escrow=escrow["id"], loan=loan["id"],
+                        item=item["id"], return_receiver=receiver_id,
+                        claim_deadline=iso(deadline),
+                    )
             # Any offers that were still dangling for this custody period are
             # moot: the custodian physically gave the item back.
             for offer in conn.execute(
@@ -2487,6 +2624,7 @@ class SwapService:
                 request=request_id, from_holder=loan["borrower_id"],
                 to_holder=receiver_id, completion_kind=completion_kind,
                 same_account_after_merge=same_account,
+                guarantee_amount=int(loan["guarantee_amount"] or 0),
             )
             return self._loan_chain_view(conn, item["id"], now)
 
@@ -2526,6 +2664,706 @@ class SwapService:
                 self._offer_view(conn, o, now)
                 for o in conn.execute(sql, tuple(params)).fetchall()
             ]
+
+    # ------------------------------------------------------------------ #
+    # Guarantee points (担保积分)
+    #
+    # Points are internal, group-only scrip.  Trustees grant points with an
+    # idempotent reference; accepting a loan offer freezes the agreed
+    # guarantee out of the borrower's available balance.  After a physical
+    # return the receiver has 48 hours to file one damage claim; an unclaimed
+    # escrow is released by the deterministic sweep, a claimed one stays
+    # frozen until a trustee approves or rejects it.  Every movement is an
+    # append-only ``point_ledger`` row, and unique indexes make double
+    # freezes, payouts or refunds impossible even under races.
+    # ------------------------------------------------------------------ #
+
+    def _trustee_by_token(self, conn: sqlite3.Connection, token: str | None) -> sqlite3.Row:
+        if not token:
+            raise ApiError(
+                401, "MISSING_TRUSTEE_TOKEN",
+                "该操作需要理事令牌 X-Trustee-Token（与会员令牌相互独立）",
+            )
+        row = conn.execute(
+            "SELECT * FROM trustees WHERE token = ?", (token,)
+        ).fetchone()
+        if row is None:
+            raise ApiError(401, "INVALID_TRUSTEE_TOKEN", "理事令牌无效")
+        return row
+
+    def _ledger(
+        self,
+        conn: sqlite3.Connection,
+        now: float,
+        account_id: str,
+        kind: str,
+        amount: int,
+        ref_kind: str | None = None,
+        ref_id: str | None = None,
+        detail: dict | None = None,
+    ) -> int:
+        cur = conn.execute(
+            "INSERT INTO point_ledger (at, account_id, kind, amount, ref_kind, ref_id, detail) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                now, account_id, kind, int(amount), ref_kind, ref_id,
+                json.dumps(detail or {}, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+        return int(cur.lastrowid)
+
+    _LEDGER_SIGN = {
+        LEDGER_GRANT: 1,
+        LEDGER_FREEZE: -1,
+        LEDGER_RELEASE: 1,
+        LEDGER_PAYOUT: 1,
+        LEDGER_REFUND: 1,
+    }
+
+    def _available_points(self, conn: sqlite3.Connection, holder_id: str) -> int:
+        """Available balance of the effective account (frozen amounts excluded).
+
+        Ledger rows are never rewritten by a merge: entries written against a
+        profile that has since been merged away are folded in here by resolving
+        every stored account through the merge chain.  The resolution is
+        memoised per transaction so the fold stays linear in the ledger size.
+        """
+        account_id = self._account_id(conn, holder_id)
+        if account_id is None:
+            return 0
+        cache: dict[str, str] = {}
+
+        def resolve(hid: str) -> str:
+            if hid not in cache:
+                cache[hid] = self._account_id(conn, hid)
+            return cache[hid]
+
+        total = 0
+        for r in conn.execute(
+            "SELECT account_id, kind, amount FROM point_ledger"
+        ).fetchall():
+            if resolve(r["account_id"]) != account_id:
+                continue
+            total += self._LEDGER_SIGN[r["kind"]] * int(r["amount"])
+        return total
+
+    def _frozen_points(self, conn: sqlite3.Connection, holder_id: str) -> int:
+        account_id = self._account_id(conn, holder_id)
+        if account_id is None:
+            return 0
+        total = 0
+        for e in conn.execute(
+            "SELECT * FROM point_escrows WHERE status = ?", (ESCROW_FROZEN,)
+        ).fetchall():
+            if self._account_id(conn, e["borrower_id"]) == account_id:
+                total += int(e["amount"])
+        return total
+
+    def _escrow_for_loan(
+        self, conn: sqlite3.Connection, loan_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM point_escrows WHERE loan_id = ?", (loan_id,)
+        ).fetchone()
+
+    def _claim_for_escrow(
+        self, conn: sqlite3.Connection, escrow_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM loan_claims WHERE escrow_id = ?", (escrow_id,)
+        ).fetchone()
+
+    def _release_escrow(
+        self,
+        conn: sqlite3.Connection,
+        escrow: sqlite3.Row,
+        now: float,
+        reason: str,
+        receiver_id: str | None = None,
+    ) -> None:
+        """Return a full escrow to the borrower's current account.
+
+        The guarded UPDATE plus the per-escrow unique ledger index make this
+        safe under any interleaving: the first caller releases, every later
+        caller finds the row already terminal.
+        """
+        cur = conn.execute(
+            "UPDATE point_escrows SET status = ?, released_at = ?, release_reason = ? "
+            "WHERE id = ? AND status = ?",
+            (ESCROW_RELEASED, now, reason, escrow["id"], ESCROW_FROZEN),
+        )
+        if cur.rowcount == 0:
+            return
+        borrower_account = self._account_id(conn, escrow["borrower_id"])
+        self._ledger(
+            conn, now, borrower_account, LEDGER_RELEASE, int(escrow["amount"]),
+            ref_kind="escrow", ref_id=escrow["id"],
+            detail={"loan_id": escrow["loan_id"], "reason": reason},
+        )
+        self._log(
+            conn, now, "GUARANTEE_RELEASED",
+            escrow=escrow["id"], loan=escrow["loan_id"], item=escrow["item_id"],
+            amount=int(escrow["amount"]), reason=reason,
+            borrower_account=borrower_account,
+            return_receiver=receiver_id,
+        )
+
+    def _sweep_points(self, conn: sqlite3.Connection, now: float) -> dict:
+        """Release escrows whose 48h claim window lapsed without a claim.
+
+        Deterministic and idempotent, and run inside every request
+        transaction: even if the service was down across the deadline, the
+        next query or point movement observes the correct balances.
+        """
+        released = []
+        rows = conn.execute(
+            "SELECT * FROM point_escrows WHERE status = ? AND claim_deadline IS NOT NULL "
+            "AND claim_deadline <= ? ORDER BY claim_deadline, id",
+            (ESCROW_FROZEN, now),
+        ).fetchall()
+        for escrow in rows:
+            if self._claim_for_escrow(conn, escrow["id"]) is not None:
+                # A claim was filed in time: the freeze waits for a trustee.
+                continue
+            self._release_escrow(
+                conn, escrow, now, RELEASE_NO_CLAIM,
+                receiver_id=escrow["return_receiver_id"],
+            )
+            released.append(escrow["id"])
+        return {"guarantees_released": released}
+
+    # -- presentation ------------------------------------------------------- #
+
+    def _claim_view(self, conn: sqlite3.Connection, claim: sqlite3.Row, now: float) -> dict:
+        claimant = self._holder_by_id(conn, claim["claimant_id"])
+        claimant_account = self._account_id(conn, claim["claimant_id"])
+        return {
+            "id": claim["id"],
+            "escrow_id": claim["escrow_id"],
+            "loan_id": claim["loan_id"],
+            "claimant": {
+                "id": claim["claimant_id"],
+                "name": claimant["name"] if claimant else None,
+            },
+            "claimant_account_id": claimant_account,
+            "amount": int(claim["amount"]),
+            "description": claim["description"],
+            "status": claim["status"],
+            "created_at": iso(claim["created_at"]),
+            "decided_at": iso(claim["decided_at"]),
+            "decided_by": claim["decided_by"],
+            "approved_amount": (
+                int(claim["approved_amount"])
+                if claim["approved_amount"] is not None
+                else None
+            ),
+            "decision_note": claim["decision_note"],
+        }
+
+    def _escrow_view(
+        self, conn: sqlite3.Connection, loan: sqlite3.Row, now: float
+    ) -> dict:
+        """Full guarantee state for one segment, including current handlers."""
+        item = self._collectible(conn, loan["item_id"])
+        escrow = self._escrow_for_loan(conn, loan["id"])
+        amount = int(loan["guarantee_amount"] or 0)
+        borrower_ref = self._holder_ref(conn, loan["borrower_id"])
+        prospective_receiver = self._return_receiver_id(conn, item, loan)
+        if escrow is None:
+            return {
+                "loan_id": loan["id"],
+                "item_id": loan["item_id"],
+                "guarantee_amount": amount,
+                "status": "none",
+                "borrower": borrower_ref,
+                "return_receiver": self._holder_ref(conn, prospective_receiver),
+                "claim": None,
+                "window": None,
+                "settlement": None,
+            }
+        claim = self._claim_for_escrow(conn, escrow["id"])
+        window = None
+        if escrow["claim_deadline"] is not None:
+            window = {
+                "opened_at": iso(escrow["returned_at"]),
+                "deadline": iso(escrow["claim_deadline"]),
+                "deadline_reached": now >= escrow["claim_deadline"],
+                "seconds_remaining": max(0, int(escrow["claim_deadline"] - now)),
+                "claim_filed": claim is not None,
+            }
+        settlement = None
+        if escrow["status"] == ESCROW_RESOLVED and claim is not None:
+            settlement = {
+                "decision": claim["status"],
+                "approved_amount": (
+                    int(claim["approved_amount"])
+                    if claim["approved_amount"] is not None
+                    else 0
+                ),
+                "refunded_amount": amount - int(claim["approved_amount"] or 0),
+                "decided_at": iso(claim["decided_at"]),
+                "decided_by": claim["decided_by"],
+                "note": claim["decision_note"],
+            }
+        elif escrow["status"] == ESCROW_RELEASED:
+            settlement = {
+                "decision": "released",
+                "reason": escrow["release_reason"],
+                "released_at": iso(escrow["released_at"]),
+                "refunded_amount": amount,
+            }
+        receiver_id = escrow["return_receiver_id"] or prospective_receiver
+        return {
+            "loan_id": loan["id"],
+            "item_id": loan["item_id"],
+            "escrow_id": escrow["id"],
+            "guarantee_amount": amount,
+            "status": escrow["status"],
+            "frozen_at": iso(escrow["frozen_at"]),
+            "released_at": iso(escrow["released_at"]),
+            "resolved_at": iso(escrow["resolved_at"]),
+            "borrower": borrower_ref,
+            # The actual receiver is fixed when the return is accepted; before
+            # that the prospective receiver of the segment is shown.
+            "return_receiver": self._holder_ref(conn, receiver_id),
+            "return_receiver_actual": (
+                self._holder_ref(conn, escrow["return_receiver_id"])
+                if escrow["return_receiver_id"] is not None
+                else None
+            ),
+            "window": window,
+            "claim": self._claim_view(conn, claim, now) if claim is not None else None,
+            "settlement": settlement,
+        }
+
+    # -- trustees ----------------------------------------------------------- #
+
+    def create_trustee(
+        self, trustee_token: str | None, name: str
+    ) -> dict:
+        now = self._now()
+        with serialized_tx(self.db_path) as conn:
+            self._sweep(conn, now)
+            existing = conn.execute("SELECT COUNT(*) AS c FROM trustees").fetchone()["c"]
+            created_by = None
+            if existing:
+                actor = self._trustee_by_token(conn, trustee_token)
+                created_by = actor["id"]
+            trustee_id = "T-" + uuid.uuid4().hex[:12]
+            token = secrets.token_urlsafe(24)
+            conn.execute(
+                "INSERT INTO trustees (id, name, token, created_at, created_by) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (trustee_id, name, token, now, created_by),
+            )
+            self._log(
+                conn, now, "TRUSTEE_CREATED", actor=trustee_id,
+                trustee=trustee_id, bootstrap=existing == 0,
+            )
+            return {
+                "id": trustee_id,
+                "name": name,
+                "token": token,
+                "created_at": iso(now),
+                "bootstrap": existing == 0,
+                "created_by": created_by,
+            }
+
+    def list_trustees(self) -> list[dict]:
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            return [
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "created_at": iso(r["created_at"]),
+                    "created_by": r["created_by"],
+                }
+                for r in conn.execute(
+                    "SELECT * FROM trustees ORDER BY created_at, id"
+                ).fetchall()
+            ]
+
+    def grant_points(
+        self,
+        trustee_token: str,
+        holder_id: str,
+        amount: int,
+        reference: str,
+    ) -> dict:
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            raise ApiError(422, "INVALID_POINT_AMOUNT", "积分金额必须是正整数")
+        reference = str(reference or "").strip()
+        if not reference:
+            raise ApiError(
+                422, "MISSING_GRANT_REFERENCE",
+                "每次发放必须带唯一发放编号 reference，用于幂等控制",
+            )
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            trustee = self._trustee_by_token(conn, trustee_token)
+            target = self._require_active_holder(conn, holder_id, "收款人")
+            try:
+                ledger_id = self._ledger(
+                    conn, now, target["id"], LEDGER_GRANT, amount,
+                    ref_kind="grant", ref_id=reference,
+                    detail={"trustee_id": trustee["id"]},
+                )
+            except sqlite3.IntegrityError as exc:
+                existing = conn.execute(
+                    "SELECT * FROM point_ledger WHERE kind = ? AND ref_id = ?",
+                    (LEDGER_GRANT, reference),
+                ).fetchone()
+                if existing is None:  # pragma: no cover - defensive
+                    raise ApiError(409, "GRANT_REFERENCE_CONFLICT", "发放编号冲突") from exc
+                if (
+                    existing["account_id"] == target["id"]
+                    and int(existing["amount"]) == amount
+                ):
+                    # Exact replay: settle once, report the original grant.
+                    return {
+                        "reference": reference,
+                        "holder_id": target["id"],
+                        "amount": amount,
+                        "ledger_id": existing["id"],
+                        "idempotent_replay": True,
+                        "granted_at": iso(existing["at"]),
+                        "available_points": self._available_points(conn, target["id"]),
+                    }
+                raise ApiError(
+                    409,
+                    "GRANT_REFERENCE_CONFLICT",
+                    "同一发放编号已生效；重用编号但改变收款人或金额一律拒绝",
+                    extra={
+                        "reference": reference,
+                        "existing_holder_id": existing["account_id"],
+                        "existing_amount": int(existing["amount"]),
+                    },
+                ) from exc
+            self._log(
+                conn, now, "POINTS_GRANTED", actor=trustee["id"],
+                trustee=trustee["id"], holder=target["id"],
+                amount=amount, reference=reference, ledger=ledger_id,
+            )
+            return {
+                "reference": reference,
+                "holder_id": target["id"],
+                "amount": amount,
+                "ledger_id": ledger_id,
+                "idempotent_replay": False,
+                "granted_at": iso(now),
+                "available_points": self._available_points(conn, target["id"]),
+            }
+
+    # -- point balances ----------------------------------------------------- #
+
+    def _points_summary(self, conn: sqlite3.Connection, holder_id: str) -> dict:
+        account_id = self._account_id(conn, holder_id)
+        frozen = self._frozen_points(conn, holder_id)
+        available = self._available_points(conn, holder_id)
+        escrows = []
+        for e in conn.execute(
+            "SELECT * FROM point_escrows WHERE status = ? ORDER BY frozen_at, id",
+            (ESCROW_FROZEN,),
+        ).fetchall():
+            if self._account_id(conn, e["borrower_id"]) != account_id:
+                continue
+            escrows.append(
+                {
+                    "escrow_id": e["id"],
+                    "loan_id": e["loan_id"],
+                    "item_id": e["item_id"],
+                    "amount": int(e["amount"]),
+                    "frozen_at": iso(e["frozen_at"]),
+                    "claim_deadline": iso(e["claim_deadline"]),
+                }
+            )
+        return {
+            "account_id": account_id,
+            "available_points": available,
+            "frozen_points": frozen,
+            "total_points": available + frozen,
+            "open_guarantees": escrows,
+        }
+
+    def get_my_points(self, token: str) -> dict:
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            holder = self._holder_by_token(conn, token)
+            return self._points_summary(conn, holder["id"])
+
+    def get_holder_points(self, trustee_token: str, holder_id: str) -> dict:
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            self._trustee_by_token(conn, trustee_token)
+            if self._holder_by_id(conn, holder_id) is None:
+                raise ApiError(404, "HOLDER_NOT_FOUND", f"持有人 {holder_id} 不存在")
+            return self._points_summary(conn, holder_id)
+
+    # -- claims ------------------------------------------------------------- #
+
+    def file_claim(
+        self, token: str, loan_id: str, amount: int, description: str
+    ) -> dict:
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            raise ApiError(422, "INVALID_CLAIM_AMOUNT", "索赔金额必须是正整数")
+        description = str(description or "").strip()
+        if not description:
+            raise ApiError(422, "MISSING_CLAIM_DESCRIPTION", "报案必须说明损坏情况")
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            holder = self._holder_by_token(conn, token)
+            loan = self._loan(conn, loan_id)
+            if loan is None:
+                raise ApiError(404, "LOAN_NOT_FOUND", f"借展 {loan_id} 不存在")
+            if loan["returned_at"] is None:
+                raise ApiError(
+                    409, "LOAN_NOT_RETURNED",
+                    "该段尚未完成还物接收，不能就其提交损坏索赔",
+                )
+            escrow = self._escrow_for_loan(conn, loan_id)
+            if escrow is None:
+                raise ApiError(
+                    409, "NO_GUARANTEE",
+                    "该段没有约定担保积分（担保额为零），无可索赔的担保",
+                )
+            if escrow["status"] != ESCROW_FROZEN:
+                raise ApiError(
+                    409, "GUARANTEE_CLOSED",
+                    f"该段担保已结束（{escrow['status']}），不能再报案",
+                )
+            if escrow["claim_deadline"] is None:
+                raise ApiError(
+                    409, "NO_CLAIM_WINDOW",
+                    "该段为同账户结清而非实物交接，不进入索赔期",
+                )
+            receiver_account = self._account_id(
+                conn, escrow["return_receiver_id"]
+            )
+            if self._account_id(conn, holder["id"]) != receiver_account:
+                raise ApiError(
+                    403, "NOT_CLAIM_AUTHORIZED",
+                    "只有实际接收还物的人（含其合档后的账户）能提交该段索赔",
+                )
+            if self._claim_for_escrow(conn, escrow["id"]) is not None:
+                raise ApiError(
+                    409, "CLAIM_ALREADY_FILED",
+                    "该段担保已有一笔索赔，每段只能报案一次",
+                )
+            if now >= escrow["claim_deadline"]:
+                raise ApiError(
+                    409, "CLAIM_WINDOW_CLOSED",
+                    "48 小时索赔期已过，不能新报案；未报案的担保将全额退回借方",
+                    extra={"claim_deadline": iso(escrow["claim_deadline"])},
+                )
+            if amount > int(escrow["amount"]):
+                raise ApiError(
+                    422, "CLAIM_EXCEEDS_GUARANTEE",
+                    f"索赔金额不能超过担保额 {escrow['amount']}",
+                )
+            claim_id = "CL-" + uuid.uuid4().hex[:12]
+            conn.execute(
+                "INSERT INTO loan_claims (id, escrow_id, loan_id, claimant_id, "
+                "amount, description, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    claim_id, escrow["id"], loan_id, escrow["return_receiver_id"],
+                    amount, description, CLAIM_OPEN, now,
+                ),
+            )
+            self._log(
+                conn, now, "CLAIM_FILED", actor=holder["id"],
+                claim=claim_id, escrow=escrow["id"], loan=loan_id,
+                item=loan["item_id"], amount=amount,
+            )
+            claim = conn.execute(
+                "SELECT * FROM loan_claims WHERE id = ?", (claim_id,)
+            ).fetchone()
+            return self._claim_view(conn, claim, now)
+
+    def list_claims(
+        self, trustee_token: str, status_filter: str | None = None
+    ) -> list[dict]:
+        allowed = {CLAIM_OPEN, CLAIM_APPROVED, CLAIM_REJECTED}
+        if status_filter is not None and status_filter not in allowed:
+            raise ApiError(
+                422, "INVALID_STATUS", f"status 必须是 {sorted(allowed)} 之一"
+            )
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            self._trustee_by_token(conn, trustee_token)
+            sql = "SELECT * FROM loan_claims"
+            params: list = []
+            if status_filter is not None:
+                sql += " WHERE status = ?"
+                params.append(status_filter)
+            sql += " ORDER BY created_at, id"
+            return [
+                self._claim_view(conn, r, now)
+                for r in conn.execute(sql, tuple(params)).fetchall()
+            ]
+
+    def list_my_claims(self, token: str) -> list[dict]:
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            holder = self._holder_by_token(conn, token)
+            account_id = self._account_id(conn, holder["id"])
+            rows = [
+                r
+                for r in conn.execute(
+                    "SELECT * FROM loan_claims ORDER BY created_at, id"
+                ).fetchall()
+                if self._account_id(conn, r["claimant_id"]) == account_id
+            ]
+            return [self._claim_view(conn, r, now) for r in rows]
+
+    def decide_claim(
+        self,
+        trustee_token: str,
+        claim_id: str,
+        decision: str,
+        approved_amount: int | None,
+        note: str | None,
+    ) -> dict:
+        if decision not in {CLAIM_APPROVED, CLAIM_REJECTED}:
+            raise ApiError(
+                422, "INVALID_CLAIM_DECISION",
+                "decision 必须是 approved 或 rejected",
+            )
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            trustee = self._trustee_by_token(conn, trustee_token)
+            claim = conn.execute(
+                "SELECT * FROM loan_claims WHERE id = ?", (claim_id,)
+            ).fetchone()
+            if claim is None:
+                raise ApiError(404, "CLAIM_NOT_FOUND", f"索赔 {claim_id} 不存在")
+            if claim["status"] != CLAIM_OPEN:
+                raise ApiError(
+                    409, "CLAIM_ALREADY_DECIDED",
+                    f"该索赔已结案（{claim['status']}），不能重复结案",
+                )
+            escrow = conn.execute(
+                "SELECT * FROM point_escrows WHERE id = ?", (claim["escrow_id"],)
+            ).fetchone()
+            if escrow is None or escrow["status"] != ESCROW_FROZEN:
+                raise ApiError(
+                    409, "GUARANTEE_CLOSED",
+                    "对应担保已不在冻结状态，无法结案",
+                )
+            amount = int(escrow["amount"])
+            if decision == CLAIM_APPROVED:
+                if (
+                    not isinstance(approved_amount, int)
+                    or isinstance(approved_amount, bool)
+                    or approved_amount <= 0
+                ):
+                    raise ApiError(
+                        422, "INVALID_APPROVED_AMOUNT",
+                        "核准金额必须是不超过索赔额的正整数",
+                    )
+                if approved_amount > int(claim["amount"]):
+                    raise ApiError(
+                        422, "APPROVAL_EXCEEDS_CLAIM",
+                        f"核准金额不能超过索赔额 {claim['amount']}",
+                    )
+                payout = approved_amount
+            else:
+                payout = 0
+            refund = amount - payout
+            borrower_account = self._account_id(conn, escrow["borrower_id"])
+            claimant_account = self._account_id(conn, claim["claimant_id"])
+
+            # Terminal state first; the unique per-escrow ledger indexes make
+            # the money movement exactly-once even against a duplicate request.
+            cur = conn.execute(
+                "UPDATE point_escrows SET status = ?, resolved_at = ? "
+                "WHERE id = ? AND status = ?",
+                (ESCROW_RESOLVED, now, escrow["id"], ESCROW_FROZEN),
+            )
+            if cur.rowcount == 0:  # pragma: no cover - guarded by claim status
+                raise ApiError(409, "GUARANTEE_CLOSED", "担保已结案")
+            conn.execute(
+                "UPDATE loan_claims SET status = ?, decided_at = ?, decided_by = ?, "
+                "approved_amount = ?, decision_note = ? WHERE id = ?",
+                (
+                    decision, now, trustee["id"], payout, note, claim["id"],
+                ),
+            )
+            if payout > 0:
+                self._ledger(
+                    conn, now, claimant_account, LEDGER_PAYOUT, payout,
+                    ref_kind="escrow", ref_id=escrow["id"],
+                    detail={"claim_id": claim["id"], "loan_id": escrow["loan_id"]},
+                )
+            if refund > 0:
+                self._ledger(
+                    conn, now, borrower_account, LEDGER_REFUND, refund,
+                    ref_kind="escrow", ref_id=escrow["id"],
+                    detail={"claim_id": claim["id"], "loan_id": escrow["loan_id"]},
+                )
+            self._log(
+                conn, now, "CLAIM_DECIDED", actor=trustee["id"],
+                claim=claim["id"], escrow=escrow["id"], loan=escrow["loan_id"],
+                decision=decision, payout=payout, refund=refund,
+                borrower_account=borrower_account,
+                claimant_account=claimant_account,
+            )
+            loan = self._loan(conn, escrow["loan_id"])
+            return self._escrow_view(conn, loan, now)
+
+    def get_guarantee(
+        self,
+        loan_id: str,
+        holder_token: str | None = None,
+        trustee_token: str | None = None,
+    ) -> dict:
+        """Guarantee state visible only to the involved parties and trustees."""
+        with serialized_tx(self.db_path) as conn:
+            now = self._now()
+            self._sweep(conn, now)
+            loan = self._loan(conn, loan_id)
+            if loan is None:
+                raise ApiError(404, "LOAN_NOT_FOUND", f"借展 {loan_id} 不存在")
+            item = self._collectible(conn, loan["item_id"])
+            is_trustee = False
+            holder_account = None
+            if trustee_token:
+                self._trustee_by_token(conn, trustee_token)
+                is_trustee = True
+            if holder_token:
+                holder = self._holder_by_token(conn, holder_token)
+                holder_account = self._account_id(conn, holder["id"])
+            if not is_trustee:
+                if holder_account is None:
+                    raise ApiError(
+                        401, "MISSING_TOKEN",
+                        "查看担保状态需要会员令牌或理事令牌",
+                    )
+                escrow = self._escrow_for_loan(conn, loan_id)
+                receiver_id = (
+                    escrow["return_receiver_id"]
+                    if escrow is not None and escrow["return_receiver_id"]
+                    else self._return_receiver_id(conn, item, loan)
+                )
+                allowed = {
+                    self._account_id(conn, loan["borrower_id"]),
+                    self._account_id(conn, receiver_id),
+                }
+                if holder_account not in allowed:
+                    raise ApiError(
+                        403, "NOT_GUARANTEE_PARTY",
+                        "担保状态只对该段借方、实际还物接收方与理事公开",
+                    )
+            return self._escrow_view(conn, loan, now)
 
     def tick(self) -> dict:
         with serialized_tx(self.db_path) as conn:
