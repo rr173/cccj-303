@@ -15,6 +15,14 @@ The database is deliberately small and normalised:
 ``reservations``   the exclusive lock a confirmation places on an item
 ``transfers``      every ownership change applied by a settlement
 ``events``         append-only audit trail used to explain outcomes
+
+Touring loans (借展) live in three extra tables:
+
+``loans``                  one row per *effective* handoff: the root loan and
+                           every accepted re-loan forms a parent-linked chain
+``loan_offers``            loan / re-loan invitations and their terminal state
+                           (pending / accepted / expired / void)
+``loan_return_requests``   one pending return handoff per outstanding segment
 """
 
 from __future__ import annotations
@@ -101,6 +109,97 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
 CREATE INDEX IF NOT EXISTS idx_proposals_expiry ON proposals(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_events_proposal ON events(proposal_id, id);
+
+-- ---------------------------------------------------------------------------
+-- Touring loans (借展).  A loan row is created only when an offer is actually
+-- accepted, i.e. when the physical item changes custodian.  Ownership
+-- (collectibles.holder_id) is deliberately never changed by a loan.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS loans (
+    id               TEXT PRIMARY KEY,
+    item_id          TEXT NOT NULL REFERENCES collectibles(id),
+    seq              INTEGER NOT NULL,
+    parent_loan_id   TEXT REFERENCES loans(id),
+    -- Snapshot of the parties at handoff time.  The root lender's rights
+    -- (recall / receive the final return) follow *current* ownership, so for
+    -- the root loan they are always resolved from collectibles.holder_id.
+    lender_id        TEXT NOT NULL REFERENCES holders(id),
+    borrower_id      TEXT NOT NULL REFERENCES holders(id),
+    created_at       REAL NOT NULL,
+    due_at           REAL NOT NULL,
+    returned_at      REAL,
+    recalled_at      REAL,
+    -- The custody period (loan whose borrower held the item) during which
+    -- this handoff was created.  NULL for the root loan, whose period starts
+    -- while the owner still holds the item.
+    custody_loan_id  TEXT REFERENCES loans(id)
+);
+
+-- At most one outstanding (unreturned) loan per sequence position per item.
+-- Together with the accepted-offer partial index below this is the hard
+-- database-level guarantee that one custody period can produce at most one
+-- successful handoff.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_loans_item_seq_open
+    ON loans(item_id, seq) WHERE returned_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_loans_item ON loans(item_id, seq);
+CREATE INDEX IF NOT EXISTS idx_loans_parent ON loans(parent_loan_id);
+CREATE INDEX IF NOT EXISTS idx_loans_custody ON loans(custody_loan_id);
+
+CREATE TABLE IF NOT EXISTS loan_offers (
+    id               TEXT PRIMARY KEY,
+    item_id          TEXT NOT NULL REFERENCES collectibles(id),
+    from_holder_id   TEXT NOT NULL REFERENCES holders(id),
+    to_holder_id     TEXT NOT NULL REFERENCES holders(id),
+    -- Loan this offer belongs to as the *next* segment (NULL for the root).
+    parent_loan_id   TEXT REFERENCES loans(id),
+    -- The custody period in which the offer was made; its acceptance can only
+    -- succeed while that same custodian still holds the physical item.
+    custody_loan_id  TEXT REFERENCES loans(id),
+    status           TEXT NOT NULL
+                     CHECK (status IN ('pending','accepted','expired','void')),
+    created_at       REAL NOT NULL,
+    expires_at       REAL NOT NULL,
+    responded_at     REAL,
+    -- The loan produced when this offer was accepted.
+    accepted_loan_id TEXT REFERENCES loans(id),
+    void_reason      TEXT,
+    CHECK (status <> 'accepted' OR accepted_loan_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_loan_offers_item ON loan_offers(item_id, id);
+CREATE INDEX IF NOT EXISTS idx_loan_offers_status ON loan_offers(status, expires_at);
+-- Only one pending offer may target a given member within one custody period.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_offer_pending_target
+    ON loan_offers(item_id, custody_loan_id, to_holder_id)
+    WHERE status = 'pending';
+-- Hard backstop for "one accepted handoff per custody period".
+CREATE UNIQUE INDEX IF NOT EXISTS uq_offer_accepted_per_custody
+    ON loan_offers(item_id, custody_loan_id)
+    WHERE status = 'accepted';
+
+CREATE TABLE IF NOT EXISTS loan_return_requests (
+    id            TEXT PRIMARY KEY,
+    loan_id       TEXT NOT NULL REFERENCES loans(id),
+    item_id       TEXT NOT NULL REFERENCES collectibles(id),
+    -- Snapshot of who may receive the return.  For the root loan this is the
+    -- owner at request time; a swap settlement voids the row when ownership
+    -- moves before the return is physically accepted.
+    to_holder_id  TEXT NOT NULL REFERENCES holders(id),
+    requested_by  TEXT NOT NULL REFERENCES holders(id),
+    status        TEXT NOT NULL
+                  CHECK (status IN ('pending','completed','void')),
+    created_at    REAL NOT NULL,
+    completed_at  REAL,
+    void_reason   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_return_requests_loan ON loan_return_requests(loan_id, id);
+-- At most one live return request per segment.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_return_pending_per_loan
+    ON loan_return_requests(loan_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_return_requests_status
+    ON loan_return_requests(status);
 """
 
 

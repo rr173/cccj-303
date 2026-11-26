@@ -88,3 +88,44 @@ def current_holder(client, item):
     r = client.get(f"/collectibles/{item}")
     assert r.status_code == 200, r.text
     return r.json()["holder"]["id"]
+
+
+# -- touring-loan helpers --------------------------------------------------- #
+
+
+def offer_loan(client, token, item_id, to_holder_id, expires_at=None, ttl_seconds=None):
+    body = {"item_id": item_id, "to_holder_id": to_holder_id}
+    if expires_at is not None:
+        body["expires_at"] = expires_at
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = ttl_seconds
+    return client.post("/loans/offers", json=body, headers={"X-Holder-Token": token})
+
+
+def accept_offer(client, token, offer_id):
+    return client.post(
+        f"/loans/offers/{offer_id}/accept", headers={"X-Holder-Token": token}
+    )
+
+
+def recall(client, token, loan_id):
+    return client.post(f"/loans/{loan_id}/recall", headers={"X-Holder-Token": token})
+
+
+def request_return(client, token, loan_id):
+    return client.post(
+        f"/loans/{loan_id}/return-requests", headers={"X-Holder-Token": token}
+    )
+
+
+def accept_return(client, token, request_id):
+    return client.post(
+        f"/loans/return-requests/{request_id}/accept",
+        headers={"X-Holder-Token": token},
+    )
+
+
+def loan_chain(client, item_id):
+    r = client.get(f"/collectibles/{item_id}/loans")
+    assert r.status_code == 200, r.text
+    return r.json()

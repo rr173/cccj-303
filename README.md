@@ -126,9 +126,9 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 | POST | `/proposals/{id}/confirm` | 以参与者本人身份确认 |
 | POST | `/proposals/{id}/withdraw` | 撤回**自己**的确认，结束整案 |
 | POST | `/proposals/{id}/reject` | 拒绝，结束整案 |
-| POST | `/tick` | 结算所有已到截止的提案 |
+| POST | `/tick` | 结算所有已到截止的提案与借展邀约、冻结逾期/召回借展链 |
 | GET | `/clock` / POST `/clock` | 读取 / 设置本地时钟 |
-| GET | `/health` | 健康检查与各状态提案计数 |
+| GET | `/health` | 健康检查与各状态提案、借展计数 |
 
 ### 错误码
 
@@ -142,7 +142,7 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 
 ## 测试覆盖
 
-`tests/` 中 20 个测试，重点覆盖需求中的边界：
+`tests/` 中 37 个测试。互换部分（20 个）重点覆盖需求中的边界：
 
 - 三人循环一次性交割；少于三人 / 重复持有人被拒；
 - 不能替别人确认；
@@ -155,14 +155,132 @@ curl -X POST localhost:8000/clock -H 'content-type: application/json' \
 - 最终确认与拒绝竞争、截止时间与最终确认竞争：查询给出最终持有人与原因；
 - 交割全有或全无（拒绝后 `transfers` 为空）。
 
+巡回借展部分（17 个，`test_loans.py` + `test_loan_races.py`）覆盖：
+
+- 根借出只移实物不移归属；借展链总览中的保管人、全部未履行责任与下一步交接；
+- 多级转借的期限不晚于上段、成员不能二次成为借方、只能逐段向上归还；
+- 同保管期多邀约、一次交接成功后其余邀约永久作废（回到原人也不复活）；
+- 邀约到期失效、借段逾期冻结新借出但不自动归还、还物仍可进行；
+- 召回冻结子链、停止待接受交接但不解除责任；还物请求的重复/作废/本人接收；
+- 互换交割与借展并存：权利随所有权移交、旧还物请求失效、下游有效邀约保留、
+  未借展藏品随交割转移；
+- 服务重启后借展链继续处理；
+- 多线程竞争：并行接受、接受 vs 召回、接受 vs 到期、接受 vs 交割、并行接收
+  还物——每个场景后直接核对 SQLite 不变量（唯一保管人、每保管期一次交接、
+  责任不提前消失、失效请求不复活）。
+
 ## 项目结构
 
 ```
 app/
   clock.py    可控制时钟
   db.py       SQLite 模式、连接与 BEGIN IMMEDIATE 事务
-  service.py  领域逻辑与全部规则
+  service.py  领域逻辑与全部规则（循环互换 + 巡回借展）
   main.py     FastAPI 路由与错误处理
 demo.py       端到端演示（相交方案 + 跨方案释放）
-tests/        测试
+demo_loans.py 巡回借展端到端演示（借出/转借/召回/逾期/还物/交割竞争）
+tests/        测试（37 个）
 ```
+
+---
+
+# 巡回借展（touring loans）
+
+在不改变藏品归属的前提下，让成员把一件藏品暂借、转借出去并逐段归还。
+借展完全复用现有的成员身份（`X-Holder-Token`）、SQLite 存储与可控时钟；
+**借展的任何环节都不修改 `collectibles.holder_id`（所有人）**，实际在谁手里
+由借展链的最后一段生效借出推导。
+
+## 核心概念
+
+| 概念 | 含义 |
+| --- | --- |
+| 所有人（owner） | `collectibles.holder_id`，互换交割可以改变它；借展不改变它 |
+| 实际保管人（custodian） | 借展中为最后一段生效借出的借方；未借展时就是所有人 |
+| 借出（loan，根段） | 所有人保管时向指定成员发起，接受后形成第 0 段 |
+| 转借（re-loan） | 借展中实际保管人向指定成员发起，接受后在链尾追加一段 |
+| 邀约（offer） | 一次借出/转借请求，状态 `pending/accepted/expired/void` |
+| 归还责任（obligation） | 每段未归还的生效借出都是一条独立责任，转借不解除上段责任 |
+| 冻结（frozen） | 任一段被召回或逾期后，该段及其下游停止新借出与待接受交接，但还物不受影响 |
+
+## 规则一览
+
+1. **只有实际保管人能发起交接**，且必须指定接收成员；接收人**本人接受**
+   才发生实物交接（不能代接受）。
+2. 请求必须写明归还期限（`expires_at` 或 `ttl_seconds`）；转借期限
+   **不得晚于上一段**的期限，否则 `422 DEADLINE_EXCEEDS_PARENT`。
+3. 同一保管期可以同时邀约不同成员，但**只能有一次交接成功**；实物一旦交
+   给别人，同保管期内其余待接受邀约立即 `void`（原因 `SUPERSEDED_BY_HANDOFF`），
+   即使实物后来回到同一人手里也不能再用——接受时会重新校验保管期与保管人。
+4. 成员不能在尚未归还的借展链中再次成为借方（`BORROWER_ALREADY_IN_CHAIN`）。
+5. **期限到点**：未接受的邀约失效（`expired`）；已借出的实物不会自动归还，
+   但该段变为逾期并冻结整链。
+6. **召回**：每笔生效借出可由其出借方召回（根段的召回权随所有权走，归当前
+   所有人）。召回把该段及下游的待接受邀约全部作废、停止新借出；责任不消失，
+   还物照常进行。
+7. **还物逐段结清**：实际保管人对**最近一笔生效借出**发起还物请求，只能交
+   给该段的接收还物方（转借段=上段出借方；根段=当前所有人），对方本人接收
+   后只结清这一段，随后可继续向上一段归还。
+8. **互换交割与借展并存**：
+   - 借展中的藏品被交割时只改所有人，不挪动实物、不结清/重订任何借出，
+     也不影响仍有效的下游交接请求；
+   - 根段的召回权与接收还物权随所有权移交给新所有人；已发给旧所有人但
+     尚未接收的根段还物请求立即 `void`（原因 `OWNERSHIP_CHANGED`），所有权
+     再转回来也不能使用；
+   - 未在借展的藏品随交割交给新所有人，旧所有人发出的待接受邀约作废。
+9. 重启后状态全部从 SQLite 恢复，未完成的借展继续处理。
+
+## 借展 API
+
+所有写接口都带 `X-Holder-Token`；时间字段接受 ISO-8601（如
+`2026-11-26T11:00:00Z`）或 epoch 秒。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/loans/offers` | 发起借出/转借：`{item_id, to_holder_id, expires_at? 或 ttl_seconds?}` |
+| GET | `/loans/offers?item_id=&status=` | 列出邀约（含 `accepted/expired/void` 历史） |
+| POST | `/loans/offers/{id}/accept` | **接收人本人**接受，完成实物交接并返回新借展段 |
+| GET | `/collectibles/{id}/loans` | 借展链总览：所有人、实际保管人、每段未履行责任、`next_handoff` |
+| GET | `/loans/{id}` | 单段借展详情（期限、逾期、召回、接收还物方、待处理邀约/还物请求） |
+| POST | `/loans/{id}/recall` | 出借方召回该笔（根段限当前所有人） |
+| POST | `/loans/{id}/return-requests` | 实际保管人就最近一段发起还物 |
+| POST | `/loans/return-requests/{id}/accept` | **接收还物方本人**接收，逐段结清 |
+
+`GET /collectibles/{id}` 也新增了 `owner`、`custodian`、`on_loan` 与 `loan`
+摘要；原有 `holder` 字段含义不变，仍表示**所有人**，互换提案的校验逻辑不变。
+
+### 借展链总览怎么读
+
+`GET /collectibles/a1/loans` 的关键字段：
+
+- `owner` / `custodian`：谁拥有、实物实际在谁手里；
+- `obligations`：每一段**尚未履行**的归还责任（`borrower` 欠 `return_receiver`
+  一件实物，`due_at` 为该段期限，`overdue/recalled/frozen` 标明状态）；
+- `next_handoff`：下一步应把实物交给谁——始终是最近一段的还物接收方，并提示
+  还物请求是否已发出、等待谁接收；
+- `loans` / `offers` / `return_requests`：完整历史，含失效原因，可审计。
+
+### 借展错误码
+
+`NOT_CUSTODIAN` `NOT_OFFER_RECIPIENT` `OFFER_CLOSED` `OFFER_EXPIRED`
+`OFFER_SUPERSEDED` `OFFER_ALREADY_PENDING` `BORROWER_ALREADY_IN_CHAIN`
+`CANNOT_LEND_TO_SELF` `DEADLINE_EXCEEDS_PARENT` `LOAN_CHAIN_FROZEN`
+`LOAN_ALREADY_RECALLED` `NOT_RECALL_AUTHORIZED` `NOT_LATEST_LOAN`
+`NOT_RETURN_RECEIVER` `RETURN_REQUEST_CLOSED` `RETURN_REQUEST_ALREADY_PENDING`
+`HANDOFF_ALREADY_COMPLETED` `LOAN_NOT_FOUND` `LOAN_OFFER_NOT_FOUND`
+`RETURN_REQUEST_NOT_FOUND`。
+
+## 借展的并发与线性化
+
+借展的每个操作同样在 `BEGIN IMMEDIATE` 事务内执行，时钟在事务内部读取；
+每个请求事务开始时先跑借展 sweep（邀约到期失效、召回/逾期子链冻结）。
+此外数据库里有三条硬约束作为兜底，任何竞争下都不可能写出非法状态：
+
+- `uq_loans_item_seq_open`：同一序号位置至多一段未归还借出；
+- `uq_offer_accepted_per_custody`：同一保管期至多一次 accepted 交接；
+- `uq_return_pending_per_loan`：同一段至多一个待接收还物请求。
+
+因此交割、接受交接、召回、到期无论怎么竞争，操作结果与之后的查询都对应
+同一个完整先后顺序：不会出现两人同时接到同一件实物、责任提前消失或已失效
+请求复活。`tests/test_loan_races.py` 用真实多线程竞争覆盖这些场景，并在
+每个场景后直接读取 SQLite 文件校验借展链不变量。

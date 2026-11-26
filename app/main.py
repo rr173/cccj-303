@@ -46,6 +46,13 @@ class ProposalCreate(BaseModel):
     ttl_seconds: float | None = Field(default=None, gt=0)
 
 
+class LoanOfferCreate(BaseModel):
+    item_id: str = Field(min_length=1)
+    to_holder_id: str = Field(min_length=1)
+    expires_at: str | float | None = None
+    ttl_seconds: float | None = Field(default=None, gt=0)
+
+
 class ClockSet(BaseModel):
     mode: str
     now: str | float | None = None
@@ -175,6 +182,73 @@ def create_app(
         x_holder_token: str | None = Header(default=None),
     ) -> dict:
         return service.reject(token_header(x_holder_token), proposal_id)
+
+    # -- touring loans (借展) ---------------------------------------------- #
+
+    @app.post("/loans/offers", status_code=201)
+    def create_loan_offer(
+        body: LoanOfferCreate,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """Lend an idle item (owner) or re-loan a held item (custodian)."""
+        return service.create_loan_offer(
+            token_header(x_holder_token),
+            body.item_id,
+            body.to_holder_id,
+            body.expires_at,
+            body.ttl_seconds,
+        )
+
+    @app.get("/loans/offers")
+    def list_loan_offers(
+        item_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ) -> list[dict]:
+        allowed = {"pending", "accepted", "expired", "void"}
+        if status is not None and status not in allowed:
+            raise ApiError(422, "INVALID_STATUS", f"status 必须是 {sorted(allowed)} 之一")
+        return service.list_loan_offers(item_id, status)
+
+    @app.post("/loans/offers/{offer_id}/accept")
+    def accept_loan_offer(
+        offer_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """Only the named recipient can accept; acceptance performs the handoff."""
+        return service.accept_loan_offer(token_header(x_holder_token), offer_id)
+
+    @app.get("/collectibles/{item_id}/loans")
+    def get_loan_chain(item_id: str) -> dict:
+        """Custodian, every outstanding return obligation and next handoff."""
+        return service.get_loan_chain(item_id)
+
+    @app.get("/loans/{loan_id}")
+    def get_loan(loan_id: str) -> dict:
+        return service.get_loan(loan_id)
+
+    @app.post("/loans/{loan_id}/recall")
+    def recall_loan(
+        loan_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """Recall one effective loan; freezes it and its downstream subtree."""
+        return service.recall_loan(token_header(x_holder_token), loan_id)
+
+    @app.post("/loans/{loan_id}/return-requests", status_code=201)
+    def request_return(
+        loan_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """Custodian offers the physical item back for this latest segment."""
+        return service.request_return(token_header(x_holder_token), loan_id)
+
+    @app.post("/loans/return-requests/{request_id}/accept")
+    def accept_return(
+        request_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        """Only the return receiver can complete the physical return."""
+        return service.accept_return(token_header(x_holder_token), request_id)
 
     # -- clock / housekeeping --------------------------------------------- #
 
