@@ -1,0 +1,226 @@
+"""FastAPI application exposing the swap service over HTTP.
+
+Authentication is intentionally lightweight: each holder gets a bearer token
+(``X-Holder-Token``) when created.  Tokens are shown once at creation and
+never returned by list endpoints.  No payment, valuation or automatic
+matching endpoints exist; proposals are always authored explicitly by a
+participant.
+"""
+
+from __future__ import annotations
+
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from .clock import Clock, iso, parse_epoch
+from .db import init_db
+from .service import ApiError, SwapService
+
+
+# --------------------------------------------------------------------------- #
+# Request models
+# --------------------------------------------------------------------------- #
+
+
+class HolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class CollectibleCreate(BaseModel):
+    id: str | None = Field(default=None, min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+
+
+class CycleEntry(BaseModel):
+    holder_id: str = Field(min_length=1)
+    item_id: str = Field(min_length=1)
+
+
+class ProposalCreate(BaseModel):
+    cycle: list[CycleEntry]
+    expires_at: str | float | None = None
+    ttl_seconds: float | None = Field(default=None, gt=0)
+
+
+class ClockSet(BaseModel):
+    mode: str
+    now: str | float | None = None
+    offset_seconds: float | None = None
+    advance_seconds: float | None = None
+
+
+# --------------------------------------------------------------------------- #
+# App factory
+# --------------------------------------------------------------------------- #
+
+
+def create_app(
+    db_path: str | None = None,
+    clock: Clock | None = None,
+    enable_clock_api: bool | None = None,
+) -> FastAPI:
+    db_path = db_path or os.environ.get("SWAP_DB", "swap.db")
+    if clock is None:
+        mode = os.environ.get("SWAP_CLOCK_MODE", "real")
+        now = os.environ.get("SWAP_CLOCK_NOW")
+        clock = Clock(mode=mode, now=parse_epoch(now) if now else None)
+    if enable_clock_api is None:
+        enable_clock_api = os.environ.get("SWAP_DISABLE_CLOCK_API", "") not in {"1", "true"}
+
+    service = SwapService(db_path=db_path, clock=clock)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        init_db(db_path)
+        yield
+
+    app = FastAPI(
+        title="无现金收藏品循环互换服务",
+        description=(
+            "由参与者提出至少三人循环方案的收藏品互换服务。"
+            "无自动撮合、无估价、无支付。"
+        ),
+        lifespan=lifespan,
+    )
+    app.state.service = service
+    app.state.clock = clock
+    app.state.db_path = db_path
+
+    @app.exception_handler(ApiError)
+    async def api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content=exc.payload())
+
+    def token_header(x_holder_token: str | None) -> str:
+        if not x_holder_token:
+            raise ApiError(401, "MISSING_TOKEN", "缺少 X-Holder-Token 请求头")
+        return x_holder_token
+
+    # -- holders ----------------------------------------------------------- #
+
+    @app.post("/holders", status_code=201)
+    def create_holder(body: HolderCreate) -> dict:
+        return service.create_holder(body.name)
+
+    @app.get("/holders")
+    def list_holders() -> list[dict]:
+        return service.list_holders()
+
+    # -- collectibles ------------------------------------------------------ #
+
+    @app.post("/collectibles", status_code=201)
+    def create_collectible(
+        body: CollectibleCreate,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        return service.create_collectible(token_header(x_holder_token), body.id, body.name)
+
+    @app.get("/collectibles")
+    def list_collectibles() -> list[dict]:
+        return service.list_collectibles()
+
+    @app.get("/collectibles/{item_id}")
+    def get_collectible(item_id: str) -> dict:
+        return service.get_collectible(item_id)
+
+    @app.get("/collectibles/{item_id}/history")
+    def collectible_history(item_id: str) -> dict:
+        return service.collectible_history(item_id)
+
+    # -- proposals --------------------------------------------------------- #
+
+    @app.post("/proposals", status_code=201)
+    def create_proposal(
+        body: ProposalCreate,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        return service.create_proposal(
+            token_header(x_holder_token),
+            [e.model_dump() for e in body.cycle],
+            body.expires_at,
+            body.ttl_seconds,
+        )
+
+    @app.get("/proposals")
+    def list_proposals(status: str | None = Query(default=None)) -> list[dict]:
+        allowed = {"open", "settled", "rejected", "expired", "invalidated"}
+        if status is not None and status not in allowed:
+            raise ApiError(422, "INVALID_STATUS", f"status 必须是 {sorted(allowed)} 之一")
+        return service.list_proposals(status)
+
+    @app.get("/proposals/{proposal_id}")
+    def get_proposal(proposal_id: str) -> dict:
+        return service.get_proposal(proposal_id)
+
+    @app.post("/proposals/{proposal_id}/confirm")
+    def confirm(
+        proposal_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        return service.confirm(token_header(x_holder_token), proposal_id)
+
+    @app.post("/proposals/{proposal_id}/withdraw")
+    def withdraw(
+        proposal_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        return service.withdraw(token_header(x_holder_token), proposal_id)
+
+    @app.post("/proposals/{proposal_id}/reject")
+    def reject(
+        proposal_id: str,
+        x_holder_token: str | None = Header(default=None),
+    ) -> dict:
+        return service.reject(token_header(x_holder_token), proposal_id)
+
+    # -- clock / housekeeping --------------------------------------------- #
+
+    @app.get("/clock")
+    def get_clock() -> dict:
+        return clock.describe()
+
+    @app.post("/clock")
+    def set_clock(body: ClockSet) -> dict:
+        if not enable_clock_api:
+            raise ApiError(403, "CLOCK_API_DISABLED", "此部署未开放时钟控制接口")
+        now = clock.now()
+        if body.mode == "real":
+            clock.set_real()
+        elif body.mode == "fixed":
+            if body.now is None:
+                raise ApiError(422, "MISSING_NOW", "fixed 模式需要 now")
+            try:
+                clock.set_fixed(parse_epoch(body.now))
+            except (ValueError, TypeError) as exc:
+                raise ApiError(422, "INVALID_NOW", f"now 无法解析: {exc}")
+        elif body.mode == "offset":
+            if body.offset_seconds is None:
+                raise ApiError(422, "MISSING_OFFSET", "offset 模式需要 offset_seconds")
+            clock.set_offset(body.offset_seconds)
+        else:
+            raise ApiError(422, "INVALID_CLOCK_MODE", "mode 必须是 real / fixed / offset")
+        if body.advance_seconds is not None:
+            clock.advance(body.advance_seconds)
+        described = clock.describe()
+        try:
+            tick = service.tick()
+        except Exception:  # pragma: no cover - tick should not fail
+            tick = None
+        return {"clock": described, "sweep": tick, "previous_now": iso(now)}
+
+    @app.post("/tick")
+    def tick() -> dict:
+        """Finalise any proposal whose deadline has already passed."""
+        return service.tick()
+
+    @app.get("/health")
+    def health() -> dict:
+        return service.health()
+
+    return app
+
+
+app = create_app()
